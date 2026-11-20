@@ -15,6 +15,7 @@ namespace ASFuelControl.Tank
         #region Event Definitions
 
         public event EventHandler<TankFillingEventArgs> FillingCompleted;
+        public event EventHandler<Common.Sales.TankFillingOperationEventArgs> FillingOperationChanged;
         public event EventHandler ProcessStateChanged;
 
         #endregion
@@ -40,6 +41,8 @@ namespace ASFuelControl.Tank
         private System.Threading.Timer waitingTimer;
         private bool waitingElapsed = false;
         private DateTime deliveryStarted;
+        private bool operationSyncPending;
+        private Common.Sales.TankFillingOperationState pendingOperationState;
 
         #endregion
 
@@ -121,10 +124,12 @@ namespace ASFuelControl.Tank
 
             //Source State is FillingInitialized
             this.Process.AddProcessTransition(this.fillingInitializedState, this.fillingState, new ASFuelControl.WorkFlow.WorkFlowProcess.ValidationkDelegate(this.IsIncreasing), null);
+            this.Process.AddProcessTransition(this.fillingInitializedState, this.waitingState, new ASFuelControl.WorkFlow.WorkFlowProcess.ValidationkDelegate(this.IsManualCompletionRequested), null);
             this.Process.AddProcessTransition(this.fillingInitializedState, this.idleState, new ASFuelControl.WorkFlow.WorkFlowProcess.ValidationkDelegate(this.CancelFilling), null);
 
             //Source State is ExtractionInitialized
             this.Process.AddProcessTransition(this.extractionInitializedState, this.extractionState, new ASFuelControl.WorkFlow.WorkFlowProcess.ValidationkDelegate(this.IsDecreasing), null);
+            this.Process.AddProcessTransition(this.extractionInitializedState, this.waitingState, new ASFuelControl.WorkFlow.WorkFlowProcess.ValidationkDelegate(this.IsManualCompletionRequested), null);
             this.Process.AddProcessTransition(this.extractionInitializedState, this.idleState, new ASFuelControl.WorkFlow.WorkFlowProcess.ValidationkDelegate(this.CancelExtraction), null);
 
             //Source State is LevelIncrease
@@ -210,6 +215,10 @@ namespace ASFuelControl.Tank
         {
             lock (this)
             {
+                if (!this.SynchronizePendingOperation())
+                {
+                    return;
+                }
                 this.RecoverWaitingState();
                 foreach (StateTransition transition in this.Process.Transitions)
                 {
@@ -306,6 +315,118 @@ namespace ASFuelControl.Tank
             }
         }
 
+        public void RestoreOperation(Common.Sales.TankFillingOperation operation)
+        {
+            if (operation == null)
+            {
+                throw new ArgumentNullException("operation");
+            }
+            if (operation.TankId != this.Tank.TankId)
+            {
+                throw new InvalidOperationException("The tank filling operation belongs to a different tank.");
+            }
+
+            lock (this)
+            {
+                bool operationAlreadyAttached = this.CurrentFillingData != null && this.CurrentFillingData.OperationId == operation.OperationId && this.Tank.FillingOperationRecoveryPending && this.Process.CurrentState == this.waitingState && operation.State == Common.Sales.TankFillingOperationState.NeedsOperatorAction;
+                if (operationAlreadyAttached)
+                {
+                    this.Tank.FillingOperationHasError = true;
+                    return;
+                }
+                this.CurrentFillingData = operation.ToFillingData();
+                this.Tank.FillingOperationId = operation.OperationId;
+                this.Tank.FillingOperationRecoveryPending = true;
+                this.Tank.InvoiceLineId = operation.InvoiceLineId;
+                this.Tank.InvoiceTypeId = operation.InvoiceTypeId;
+                this.Tank.FillingFuelTypeId = operation.FuelTypeId;
+                this.Tank.VehicleId = operation.VehicleId;
+                this.Tank.IsLiterCheck = operation.IsLiterCheck;
+                this.Tank.DeliveryStarted = operation.DeliveryStarted;
+                this.Tank.WaitingStarted = operation.WaitingStarted;
+                this.Tank.WaitingShouldEnd = operation.WaitingShouldEnd;
+                if (operation.StartValues != null)
+                {
+                    this.Tank.FillingStartTankLevel = operation.StartValues.FuelHeight;
+                    this.Tank.LastFuelHeight = operation.StartValues.FuelHeight;
+                }
+
+                bool isReady = operation.State == Common.Sales.TankFillingOperationState.ReadyToComplete;
+                bool needsOperator = operation.State == Common.Sales.TankFillingOperationState.NeedsOperatorAction;
+                this.Tank.FillingOperationHasError = needsOperator;
+                this.Tank.ManualCompletionRequested = false;
+                if (isReady || needsOperator || operation.State == Common.Sales.TankFillingOperationState.Waiting)
+                {
+                    this.Process.PreviousState = operation.Mode == Common.Sales.TankFillingData.DataModeEnum.Filling ? this.fillingState : this.extractionState;
+                    this.Process.CurrentState = this.waitingState;
+                    this.Tank.TankStatus = Common.Enumerators.TankStatusEnum.Waiting;
+                    if (needsOperator)
+                    {
+                        this.Tank.WaitingShouldEnd = DateTime.MinValue;
+                        this.waitingElapsed = false;
+                        this.RestoreWaitingTimer();
+                    }
+                    else
+                    {
+                        this.RestoreWaitingTimer();
+                    }
+                    if (isReady)
+                    {
+                        this.Tank.ManualCompletionRequested = true;
+                    }
+                    return;
+                }
+
+                if (operation.State == Common.Sales.TankFillingOperationState.Active)
+                {
+                    this.Process.CurrentState = operation.Mode == Common.Sales.TankFillingData.DataModeEnum.Filling ? this.fillingState : this.extractionState;
+                    this.Tank.TankStatus = operation.Mode == Common.Sales.TankFillingData.DataModeEnum.Filling ? Common.Enumerators.TankStatusEnum.Filling : Common.Enumerators.TankStatusEnum.FuelExtraction;
+                    return;
+                }
+
+                this.Process.CurrentState = operation.Mode == Common.Sales.TankFillingData.DataModeEnum.Filling ? this.fillingInitializedState : this.extractionInitializedState;
+                this.Tank.TankStatus = operation.Mode == Common.Sales.TankFillingData.DataModeEnum.Filling ? Common.Enumerators.TankStatusEnum.FillingInit : Common.Enumerators.TankStatusEnum.FuelExtractionInit;
+                this.Tank.InitializeFilling = operation.Mode == Common.Sales.TankFillingData.DataModeEnum.Filling;
+                this.Tank.InitializeExtraction = operation.Mode == Common.Sales.TankFillingData.DataModeEnum.Extraction;
+            }
+        }
+
+        public void AdoptPersistedOperation(Guid operationId)
+        {
+            lock (this)
+            {
+                if (this.CurrentFillingData == null || this.CurrentFillingData.OperationId != operationId)
+                {
+                    return;
+                }
+                if (this.waitingTimer != null)
+                {
+                    this.waitingTimer.Dispose();
+                    this.waitingTimer = null;
+                }
+                this.Process.PreviousState = this.Process.CurrentState;
+                this.Process.CurrentState = this.idleState;
+                this.CurrentFillingData = null;
+                this.Tank.TankStatus = Common.Enumerators.TankStatusEnum.Idle;
+                this.Tank.FillingOperationId = Guid.Empty;
+                this.Tank.FillingOperationRecoveryPending = false;
+                this.Tank.FillingOperationHasError = false;
+                this.Tank.ManualCompletionRequested = false;
+                this.Tank.FillingFinished = false;
+                this.Tank.ExtractionFinished = false;
+                this.Tank.InitializeFilling = false;
+                this.Tank.InitializeExtraction = false;
+                this.Tank.InvoiceLineId = Guid.Empty;
+                this.Tank.InvoiceTypeId = Guid.Empty;
+                this.Tank.FillingFuelTypeId = Guid.Empty;
+                this.Tank.VehicleId = Guid.Empty;
+                this.Tank.WaitingStarted = DateTime.MinValue;
+                this.Tank.WaitingShouldEnd = DateTime.MinValue;
+                this.waitingElapsed = false;
+                this.operationSyncPending = false;
+            }
+        }
+
         private Common.Sales.TankFillingData CreateCurrentFillingData(Common.Sales.TankFillingData.DataModeEnum mode)
         {
             DateTime deliveryStarted = this.Tank.DeliveryStarted;
@@ -315,6 +436,7 @@ namespace ASFuelControl.Tank
                 deliveryStarted = DateTime.Now;
 
             Common.Sales.TankFillingData data = new Common.Sales.TankFillingData();
+            data.OperationId = Guid.NewGuid();
             data.TankId = this.Tank.TankId;
             data.Mode = mode;
             data.InvoiceLineId = this.Tank.InvoiceLineId;
@@ -322,8 +444,120 @@ namespace ASFuelControl.Tank
             data.FuelTypeId = this.Tank.FillingFuelTypeId;
             data.VehicelId = this.Tank.VehicleId;
             data.DeliveryStarted = deliveryStarted;
-            data.StartValues = new Common.TankValues() { FuelHeight = this.Tank.FillingStartTankLevel };
+            data.StartValues = this.CreateTankValuesSnapshot(this.Tank.FillingStartTankLevel);
             return data;
+        }
+
+        private Common.TankValues CreateTankValuesSnapshot(decimal fuelHeight)
+        {
+            Common.TankValues values = new Common.TankValues();
+            values.FuelHeight = fuelHeight;
+            values.WaterHeight = this.Tank.CurrentWaterLevel;
+            values.CurrentTemperatur = this.Tank.CurrentTemperature;
+            values.LastMeasureTime = DateTime.Now;
+            return values;
+        }
+
+        private Common.Sales.TankFillingOperation CreateOperation(Common.Sales.TankFillingOperationState state)
+        {
+            if (this.CurrentFillingData == null)
+            {
+                throw new InvalidOperationException("Tank filling operation data has not been initialized.");
+            }
+
+            Common.Sales.TankFillingOperation operation = new Common.Sales.TankFillingOperation();
+            operation.OperationId = this.CurrentFillingData.OperationId;
+            operation.TankId = this.CurrentFillingData.TankId;
+            operation.Mode = this.CurrentFillingData.Mode;
+            operation.State = state;
+            operation.IsLiterCheck = this.Tank.IsLiterCheck;
+            operation.InvoiceLineId = this.CurrentFillingData.InvoiceLineId;
+            operation.InvoiceTypeId = this.CurrentFillingData.InvoiceTypeId;
+            operation.FuelTypeId = this.CurrentFillingData.FuelTypeId;
+            operation.VehicleId = this.CurrentFillingData.VehicelId;
+            operation.StartValues = this.CurrentFillingData.StartValues;
+            operation.EndValues = this.CurrentFillingData.EndValues;
+            operation.Started = this.CurrentFillingData.StartValues == null ? DateTime.Now : this.CurrentFillingData.StartValues.LastMeasureTime;
+            operation.DeliveryStarted = this.CurrentFillingData.DeliveryStarted;
+            operation.WaitingStarted = this.Tank.WaitingStarted;
+            operation.WaitingShouldEnd = this.Tank.WaitingShouldEnd;
+            return operation;
+        }
+
+        private void PersistOperation(Common.Sales.TankFillingOperationState state)
+        {
+            Common.Sales.TankFillingOperation operation = this.CreateOperation(state);
+            if (this.FillingOperationChanged == null)
+            {
+                throw new InvalidOperationException("No durable tank filling operation store is configured.");
+            }
+            Common.Sales.TankFillingOperationEventArgs eventArgs = new Common.Sales.TankFillingOperationEventArgs(operation, Common.Sales.TankFillingOperationChangeType.Save);
+            this.FillingOperationChanged(this, eventArgs);
+            this.Tank.FillingOperationId = operation.OperationId;
+            this.operationSyncPending = false;
+        }
+
+        private void DeleteOperation()
+        {
+            if (this.CurrentFillingData == null || this.CurrentFillingData.OperationId == Guid.Empty)
+            {
+                return;
+            }
+            Common.Sales.TankFillingOperation operation = this.CreateOperation(Common.Sales.TankFillingOperationState.Initialized);
+            if (this.FillingOperationChanged == null)
+            {
+                throw new InvalidOperationException("No durable tank filling operation store is configured.");
+            }
+            Common.Sales.TankFillingOperationEventArgs eventArgs = new Common.Sales.TankFillingOperationEventArgs(operation, Common.Sales.TankFillingOperationChangeType.Delete);
+            this.FillingOperationChanged(this, eventArgs);
+            this.Tank.FillingOperationId = Guid.Empty;
+            this.Tank.FillingOperationRecoveryPending = false;
+            this.Tank.FillingOperationHasError = false;
+            this.CurrentFillingData = null;
+        }
+
+        private bool SynchronizePendingOperation()
+        {
+            if (!this.operationSyncPending)
+            {
+                return true;
+            }
+            try
+            {
+                this.PersistOperation(this.pendingOperationState);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                this.LogOperationFailure("Tank filling operation synchronization failed.", ex);
+                return false;
+            }
+        }
+
+        private void QueueOperationSynchronization(Common.Sales.TankFillingOperationState state)
+        {
+            this.pendingOperationState = state;
+            this.operationSyncPending = true;
+            try
+            {
+                this.PersistOperation(state);
+            }
+            catch (Exception ex)
+            {
+                this.LogOperationFailure("Tank filling operation state will be retried on the next workflow validation.", ex);
+            }
+        }
+
+        private void LogOperationFailure(string message, Exception ex)
+        {
+            try
+            {
+                Common.Logger.Instance.Error(message);
+                Common.Logger.Instance.Error(ex);
+            }
+            catch
+            {
+            }
         }
 
         private void RecoverWaitingState()
@@ -469,17 +703,24 @@ namespace ASFuelControl.Tank
             bool ret = this.Tank.InitializeFilling && currentState;
             if (ret)
             {
-                if (this.CurrentFillingData == null)
-                    this.CurrentFillingData = new Common.Sales.TankFillingData();
-                this.CurrentFillingData.StartValues = new Common.TankValues() { FuelHeight = this.Tank.CurrentFuelLevel };
                 this.Tank.FillingStartTankLevel = this.Tank.CurrentFuelLevel;
+                if (this.CurrentFillingData == null)
+                {
+                    this.CurrentFillingData = this.CreateCurrentFillingData(Common.Sales.TankFillingData.DataModeEnum.Filling);
+                }
+                this.PersistOperation(Common.Sales.TankFillingOperationState.Initialized);
             }
-            return this.Tank.InitializeFilling && currentState;
+            return ret;
         }
 
         private bool CancelFilling(object foo)
         {
-            return !this.Tank.InitializeFilling;
+            bool cancel = !this.Tank.InitializeFilling;
+            if (cancel)
+            {
+                this.DeleteOperation();
+            }
+            return cancel;
         }
 
         private bool QueryExtraction(object foo)
@@ -488,27 +729,39 @@ namespace ASFuelControl.Tank
             bool ret = this.Tank.InitializeExtraction && correntState;
             if (ret)
             {
-                if (this.CurrentFillingData == null)
-                    this.CurrentFillingData = new Common.Sales.TankFillingData();
-                this.CurrentFillingData.StartValues = new Common.TankValues() { FuelHeight = this.Tank.CurrentFuelLevel };
                 this.Tank.FillingStartTankLevel = this.Tank.CurrentFuelLevel;
+                if (this.CurrentFillingData == null)
+                {
+                    this.CurrentFillingData = this.CreateCurrentFillingData(Common.Sales.TankFillingData.DataModeEnum.Extraction);
+                }
+                this.PersistOperation(Common.Sales.TankFillingOperationState.Initialized);
             }
-            return this.Tank.InitializeExtraction && correntState;
+            return ret;
         }
 
         private bool CancelExtraction(object foo)
         {
-            return !this.Tank.InitializeExtraction;
+            bool cancel = !this.Tank.InitializeExtraction;
+            if (cancel)
+            {
+                this.DeleteOperation();
+            }
+            return cancel;
         }
 
         private bool IsFillingFinished(object foo)
         {
-            return this.Tank.FillingFinished;
+            return this.Tank.FillingFinished || this.Tank.ManualCompletionRequested;
         }
 
         private bool IsExtractionFinished(object foo)
         {
-            return this.Tank.ExtractionFinished;
+            return this.Tank.ExtractionFinished || this.Tank.ManualCompletionRequested;
+        }
+
+        private bool IsManualCompletionRequested(object foo)
+        {
+            return this.Tank.ManualCompletionRequested;
         }
 
         private bool IsCorrectLevel(object foo)
@@ -526,7 +779,17 @@ namespace ASFuelControl.Tank
                 this.Tank.WaitingShouldEnd.Year >= 2000 &&
                 this.Tank.WaitingShouldEnd <= DateTime.Now)
                 this.waitingElapsed = true;
-            return this.waitingElapsed;
+            bool shouldComplete = this.waitingElapsed || this.Tank.ManualCompletionRequested;
+            if (!shouldComplete)
+            {
+                return false;
+            }
+            if (this.CurrentFillingData.EndValues == null)
+            {
+                this.CurrentFillingData.EndValues = this.CreateTankValuesSnapshot(this.Tank.CurrentFuelLevel);
+            }
+            this.PersistOperation(Common.Sales.TankFillingOperationState.ReadyToComplete);
+            return true;
         }
 
         private bool HasNoAlerts(object foo)
@@ -814,7 +1077,10 @@ namespace ASFuelControl.Tank
                                 {
                                     this.CurrentFillingData.StartValues = new Common.TankValues() { FuelHeight = this.Tank.FillingStartTankLevel };
                                 }
-                                this.CurrentFillingData.EndValues = this.Tank.TankValues;
+                                if (this.CurrentFillingData.EndValues == null)
+                                {
+                                    this.CurrentFillingData.EndValues = this.CreateTankValuesSnapshot(this.Tank.CurrentFuelLevel);
+                                }
                                 this.FillingCompleted(this, new TankFillingEventArgs(this.CurrentFillingData));
                             }
                             this.CurrentFillingData = null;
@@ -847,34 +1113,45 @@ namespace ASFuelControl.Tank
                     }
                     this.Tank.WaitingStarted = DateTime.MinValue;
                     this.Tank.WaitingShouldEnd = DateTime.MinValue;
+                    this.Tank.ManualCompletionRequested = false;
 
                 }
-                else if (this.Process.CurrentState == this.waitingState && this.Process.PreviousState == this.fillingState)
+                else if (this.Process.CurrentState == this.waitingState && (this.Process.PreviousState == this.fillingState || this.Process.PreviousState == this.fillingInitializedState))
                 {
                     this.waitingElapsed = false;
-                    this.CurrentFillingData = this.CreateCurrentFillingData(Common.Sales.TankFillingData.DataModeEnum.Filling);
+                    if (this.CurrentFillingData == null)
+                    {
+                        this.CurrentFillingData = this.CreateCurrentFillingData(Common.Sales.TankFillingData.DataModeEnum.Filling);
+                    }
                     this.Tank.WaitingStarted = DateTime.Now;
                     if (this.Tank.IsLiterCheck)
                     {
-                        this.CurrentWaitingTime = TimeSpan.FromMilliseconds(this.Tank.LiterCheckTime);
+                        TimeSpan literCheckWaitingTime = TimeSpan.FromMilliseconds(this.Tank.LiterCheckTime);
+                        this.CurrentWaitingTime = literCheckWaitingTime;
                         this.waitingTimer = new System.Threading.Timer(new System.Threading.TimerCallback(this.WaitingElapsed), null, this.Tank.LiterCheckTime, System.Threading.Timeout.Infinite);
-                        this.Tank.WaitingShouldEnd = this.Tank.WaitingStarted.Add(TimeSpan.FromMilliseconds(this.Tank.LiterCheckTime));
+                        this.Tank.WaitingShouldEnd = this.Tank.WaitingStarted.Add(literCheckWaitingTime);
                     }
                     else
                     {
-                        this.CurrentWaitingTime = TimeSpan.FromMilliseconds(this.Tank.DeliveryTime);
+                        TimeSpan deliveryWaitingTime = TimeSpan.FromMilliseconds(this.Tank.DeliveryTime);
+                        this.CurrentWaitingTime = deliveryWaitingTime;
                         this.waitingTimer = new System.Threading.Timer(new System.Threading.TimerCallback(this.WaitingElapsed), null, this.Tank.DeliveryTime, System.Threading.Timeout.Infinite);
-                        this.Tank.WaitingShouldEnd = this.Tank.WaitingStarted.Add(TimeSpan.FromMilliseconds(this.Tank.DeliveryTime));
+                        this.Tank.WaitingShouldEnd = this.Tank.WaitingStarted.Add(deliveryWaitingTime);
                     }
 
                 }
-                else if (this.Process.CurrentState == this.waitingState && this.Process.PreviousState == this.extractionState)
+                else if (this.Process.CurrentState == this.waitingState && (this.Process.PreviousState == this.extractionState || this.Process.PreviousState == this.extractionInitializedState))
                 {
                     this.waitingElapsed = false;
-                    this.CurrentFillingData = this.CreateCurrentFillingData(Common.Sales.TankFillingData.DataModeEnum.Extraction);
+                    if (this.CurrentFillingData == null)
+                    {
+                        this.CurrentFillingData = this.CreateCurrentFillingData(Common.Sales.TankFillingData.DataModeEnum.Extraction);
+                    }
                     this.Tank.WaitingStarted = DateTime.Now;
-                    this.CurrentWaitingTime = TimeSpan.FromMilliseconds(this.Tank.DeliveryTime);
+                    TimeSpan deliveryWaitingTime = TimeSpan.FromMilliseconds(this.Tank.DeliveryTime);
+                    this.CurrentWaitingTime = deliveryWaitingTime;
                     this.waitingTimer = new System.Threading.Timer(new System.Threading.TimerCallback(this.WaitingElapsed), null, this.Tank.DeliveryTime, System.Threading.Timeout.Infinite);
+                    this.Tank.WaitingShouldEnd = this.Tank.WaitingStarted.Add(deliveryWaitingTime);
                 }
                 else if (this.Process.CurrentState == this.errorState)
                 {
@@ -899,6 +1176,10 @@ namespace ASFuelControl.Tank
                         this.Tank.TankStatus = Common.Enumerators.TankStatusEnum.Filling;
                         this.deliveryStarted = DateTime.Now;
                         this.Tank.DeliveryStarted = this.deliveryStarted;
+                        if (this.CurrentFillingData != null)
+                        {
+                            this.CurrentFillingData.DeliveryStarted = this.deliveryStarted;
+                        }
                         break;
                     case "Waiting":
                         this.Tank.TankStatus = Common.Enumerators.TankStatusEnum.Waiting;
@@ -910,6 +1191,10 @@ namespace ASFuelControl.Tank
                         this.Tank.TankStatus = Common.Enumerators.TankStatusEnum.FuelExtraction;
                         this.deliveryStarted = DateTime.Now;
                         this.Tank.DeliveryStarted = this.deliveryStarted;
+                        if (this.CurrentFillingData != null)
+                        {
+                            this.CurrentFillingData.DeliveryStarted = this.deliveryStarted;
+                        }
                         break;
                     case "LevelIncrease":
                         this.Tank.TankStatus = Common.Enumerators.TankStatusEnum.LevelIncrease;
@@ -940,6 +1225,14 @@ namespace ASFuelControl.Tank
                         //case "HighWater":
                         //    this.Tank.TankStatus = Common.Enumerators.TankStatusEnum.HighWaterLevel;
                         //    break; 
+                }
+                if (this.Process.CurrentState == this.fillingState || this.Process.CurrentState == this.extractionState)
+                {
+                    this.QueueOperationSynchronization(Common.Sales.TankFillingOperationState.Active);
+                }
+                else if (this.Process.CurrentState == this.waitingState)
+                {
+                    this.QueueOperationSynchronization(Common.Sales.TankFillingOperationState.Waiting);
                 }
                 System.Console.WriteLine(string.Format("Tank : {0}  State : {1}", this.Tank.TankNumber, this.Process.CurrentState));
 

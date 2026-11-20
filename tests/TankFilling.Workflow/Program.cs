@@ -1,0 +1,226 @@
+using System;
+using System.Collections.Generic;
+using ASFuelControl.Common.Sales;
+using ASFuelControl.Tank;
+using ASFuelControl.VirtualDevices;
+
+internal static class Program
+{
+    private static readonly List<TankFillingOperation> SavedOperations = new List<TankFillingOperation>();
+    private static TankFillingData completedFilling;
+    private static bool failNextOperationSave;
+
+    private static int Main()
+    {
+        try
+        {
+            VerifyInitializationWaitsForDatabase();
+            VerifyDurableLifecycle();
+            VerifyRestartRecovery();
+            VerifyErrorRecoveryWithoutRestart();
+            Console.WriteLine("Tank filling workflow tests passed.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex);
+            return 1;
+        }
+    }
+
+    private static void VerifyInitializationWaitsForDatabase()
+    {
+        SavedOperations.Clear();
+        completedFilling = null;
+        VirtualTank tank = CreateTank();
+        TankWorkFlow workflow = CreateWorkflow(tank);
+        tank.InitializeFilling = true;
+        failNextOperationSave = true;
+
+        workflow.ValidateTransitions();
+        Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.Idle, "The workflow advanced even though the operation could not be persisted.");
+        Guid firstOperationId = workflow.CurrentFillingData.OperationId;
+
+        workflow.ValidateTransitions();
+        Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.FillingInit, "The initialization was not retried after the database recovered.");
+        Assert(SavedOperations.Count == 1, "The retried operation was not persisted.");
+        Assert(SavedOperations[0].OperationId == firstOperationId, "A retry changed the stable operation id.");
+    }
+
+    private static void VerifyDurableLifecycle()
+    {
+        SavedOperations.Clear();
+        completedFilling = null;
+        VirtualTank tank = CreateTank();
+        TankWorkFlow workflow = CreateWorkflow(tank);
+
+        tank.InitializeFilling = true;
+        workflow.ValidateTransitions();
+        Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.FillingInit, "The filling was not initialized.");
+        Assert(SavedOperations.Count == 1, "The initialized operation was not persisted.");
+        Guid operationId = SavedOperations[0].OperationId;
+        Assert(operationId != Guid.Empty, "The filling operation id was not assigned.");
+        Assert(SavedOperations[0].StartValues.FuelHeight == 100, "The immutable start level was not captured.");
+
+        failNextOperationSave = true;
+        workflow.ValidateTransitions();
+        Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.Filling, "The filling did not become active.");
+        TankFillingOperation operationBeforeRetry = LastOperation();
+        Assert(operationBeforeRetry.State == TankFillingOperationState.Initialized, "A failed active-state write was reported as successful.");
+
+        workflow.ValidateTransitions();
+        TankFillingOperation activeOperation = LastOperation();
+        Assert(activeOperation.State == TankFillingOperationState.Active, "The active state was not persisted.");
+
+        tank.CurrentFuelLevel = 125;
+        tank.ManualCompletionRequested = true;
+        workflow.ValidateTransitions();
+        Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.Waiting, "Manual completion did not enter waiting.");
+        TankFillingOperation waitingOperation = LastOperation();
+        Assert(waitingOperation.State == TankFillingOperationState.Waiting, "The waiting state was not persisted.");
+
+        workflow.ValidateTransitions();
+        Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.Idle, "The filling did not complete.");
+        TankFillingOperation readyOperation = LastOperation();
+        Assert(readyOperation.State == TankFillingOperationState.ReadyToComplete, "The ready state was not persisted before completion.");
+        Assert(completedFilling != null, "The completed filling was not emitted.");
+        Assert(completedFilling.OperationId == operationId, "The stable operation id changed during the workflow.");
+        Assert(completedFilling.EndValues.FuelHeight == 125, "The completion snapshot was not captured.");
+    }
+
+    private static void VerifyRestartRecovery()
+    {
+        SavedOperations.Clear();
+        completedFilling = null;
+        Guid operationId = Guid.NewGuid();
+        Guid tankId = Guid.NewGuid();
+        TankFillingOperation operation = new TankFillingOperation();
+        operation.OperationId = operationId;
+        operation.TankId = tankId;
+        operation.Mode = TankFillingData.DataModeEnum.Extraction;
+        operation.State = TankFillingOperationState.Active;
+        operation.Started = DateTime.Now.AddMinutes(-5);
+        operation.DeliveryStarted = DateTime.Now.AddMinutes(-4);
+        operation.StartValues = new ASFuelControl.Common.TankValues();
+        operation.StartValues.FuelHeight = 80;
+        operation.StartValues.CurrentTemperatur = 15;
+
+        VirtualTank tank = CreateTank();
+        tank.TankId = tankId;
+        tank.CurrentFuelLevel = 95;
+        TankWorkFlow workflow = CreateWorkflow(tank);
+        workflow.RestoreOperation(operation);
+
+        Assert(tank.FillingOperationRecoveryPending, "The restored operation was not exposed for recovery.");
+        Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.FuelExtraction, "The active extraction state was not restored.");
+        Assert(tank.LastFuelHeight == 80, "The persisted start level was not restored as the comparison baseline.");
+
+        tank.ManualCompletionRequested = true;
+        workflow.ValidateTransitions();
+        workflow.ValidateTransitions();
+        Assert(completedFilling != null, "The restored operation could not be completed manually.");
+        Assert(completedFilling.OperationId == operationId, "Recovery did not preserve the stable operation id.");
+    }
+
+    private static void VerifyErrorRecoveryWithoutRestart()
+    {
+        SavedOperations.Clear();
+        completedFilling = null;
+        Guid operationId = Guid.NewGuid();
+        Guid tankId = Guid.NewGuid();
+        TankFillingOperation operation = new TankFillingOperation();
+        operation.OperationId = operationId;
+        operation.TankId = tankId;
+        operation.Mode = TankFillingData.DataModeEnum.Filling;
+        operation.State = TankFillingOperationState.NeedsOperatorAction;
+        operation.Started = DateTime.Now.AddMinutes(-10);
+        operation.DeliveryStarted = DateTime.Now.AddMinutes(-9);
+        operation.StartValues = new ASFuelControl.Common.TankValues();
+        operation.StartValues.FuelHeight = 100;
+        operation.EndValues = new ASFuelControl.Common.TankValues();
+        operation.EndValues.FuelHeight = 120;
+        operation.LastError = "Simulated final persistence timeout.";
+
+        VirtualTank tank = CreateTank();
+        tank.TankId = tankId;
+        tank.CurrentFuelLevel = 121;
+        tank.ManualCompletionRequested = true;
+        TankWorkFlow workflow = CreateWorkflow(tank);
+        workflow.RestoreOperation(operation);
+
+        Assert(tank.FillingOperationRecoveryPending, "The errored operation was not exposed for manual completion.");
+        Assert(tank.FillingOperationHasError, "The errored operation was not marked as requiring operator action.");
+        Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.Waiting, "The errored operation was not restored to a closable state.");
+        Assert(!tank.ManualCompletionRequested, "The errored operation completed without an explicit operator action.");
+
+        tank.ManualCompletionRequested = true;
+        workflow.RestoreOperation(operation);
+        Assert(tank.ManualCompletionRequested, "A repeated error notification discarded the operator's completion request.");
+        workflow.ValidateTransitions();
+        Assert(completedFilling != null, "The errored operation could not be completed without restarting.");
+        Assert(completedFilling.OperationId == operationId, "Manual error recovery changed the stable operation id.");
+        Assert(completedFilling.EndValues.FuelHeight == 120, "Manual error recovery did not preserve the stored end snapshot.");
+    }
+
+    private static VirtualTank CreateTank()
+    {
+        VirtualTank tank = new VirtualTank();
+        tank.TankId = Guid.NewGuid();
+        tank.TankStatus = ASFuelControl.Common.Enumerators.TankStatusEnum.Idle;
+        tank.ConnectedNozzles = new VirtualNozzle[0];
+        tank.CurrentFuelLevel = 100;
+        tank.CurrentWaterLevel = 2;
+        tank.CurrentTemperature = 15;
+        tank.LastFuelHeight = 100;
+        tank.LastWaterHeight = 2;
+        tank.LastTemperature = 15;
+        tank.DeliveryTime = 60000;
+        tank.LiterCheckTime = 60000;
+        tank.IsLiterCheck = true;
+        tank.TankValues = new ASFuelControl.Common.TankValues();
+        tank.TankValues.FuelHeight = 100;
+        tank.TankValues.WaterHeight = 2;
+        tank.TankValues.CurrentTemperatur = 15;
+        return tank;
+    }
+
+    private static TankWorkFlow CreateWorkflow(VirtualTank tank)
+    {
+        TankWorkFlow workflow = new TankWorkFlow(tank);
+        workflow.FillingOperationChanged += WorkflowFillingOperationChanged;
+        workflow.FillingCompleted += WorkflowFillingCompleted;
+        workflow.Process.IsInitialized = true;
+        return workflow;
+    }
+
+    private static void WorkflowFillingOperationChanged(object sender, TankFillingOperationEventArgs e)
+    {
+        if (failNextOperationSave)
+        {
+            failNextOperationSave = false;
+            throw new InvalidOperationException("Simulated database timeout.");
+        }
+        if (e.ChangeType == TankFillingOperationChangeType.Save)
+        {
+            SavedOperations.Add(e.Operation);
+        }
+    }
+
+    private static void WorkflowFillingCompleted(object sender, TankFillingEventArgs e)
+    {
+        completedFilling = e.Data;
+    }
+
+    private static TankFillingOperation LastOperation()
+    {
+        return SavedOperations[SavedOperations.Count - 1];
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+}

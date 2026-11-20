@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" />
+  <PropertyGroup>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">AnyCPU</Platform>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>TankFilling.Workflow.Tests</AssemblyName>
+    <TargetFrameworkVersion>v4.6</TargetFrameworkVersion>
+    <LangVersion>7.3</LangVersion>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>..\..\packages\Newtonsoft.Json.13.0.3\lib\net45\Newtonsoft.Json.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <ProjectReference Include="..\..\ASFuelControl.Common\ASFuelControl.Common.csproj">
+      <Name>ASFuelControl.Common</Name>
+    </ProjectReference>
+    <ProjectReference Include="..\..\ASFuelControl.VirtualDevices\ASFuelControl.VirtualDevices.csproj">
+      <Name>ASFuelControl.VirtualDevices</Name>
+    </ProjectReference>
+    <ProjectReference Include="..\..\ASFuelControl.WorkFlow\ASFuelControl.WorkFlow.csproj">
+      <Name>ASFuelControl.WorkFlow</Name>
+    </ProjectReference>
+    <ProjectReference Include="..\..\ASFuelControl.Tank\ASFuelControl.Tank.csproj">
+      <Name>ASFuelControl.Tank</Name>
+    </ProjectReference>
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

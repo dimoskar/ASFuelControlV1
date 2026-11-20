@@ -88,6 +88,15 @@ namespace ASFuelControl.WorkFlow
             }
             catch (Exception ex)
             {
+                string transitionDescription = string.Format("Transition validation failed for {0} -> {1} ({2}).", this.SourceState.Name, this.TargetState.Name, this.ValidationMethod.Method.Name);
+                try
+                {
+                    Common.Logger.Instance.Error(transitionDescription);
+                    Common.Logger.Instance.Error(ex);
+                }
+                catch
+                {
+                }
                 return false;
             }
             finally

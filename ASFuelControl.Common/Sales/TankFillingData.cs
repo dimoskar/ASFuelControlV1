@@ -7,6 +7,7 @@ namespace ASFuelControl.Common.Sales
 {
     public class TankFillingData
     {
+        public Guid OperationId { set; get; }
         public Guid TankId { set; get; }
         public Guid InvoiceLineId { set; get; }
         public Guid InvoiceTypeId { set; get; }

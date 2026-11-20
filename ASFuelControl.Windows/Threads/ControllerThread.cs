@@ -46,6 +46,7 @@ namespace ASFuelControl.Windows.Threads
 
         public event EventHandler<ASFuelControl.WorkFlow.SaleCompletedArgs> SaleAvaliable;
         public event EventHandler TankFillingAvaliable;
+        public event EventHandler<Common.Sales.TankFillingOperationEventArgs> TankFillingOperationChanged;
         public event EventHandler<TankValuesEventArgs> TankValuesAvaliable;
         public event EventHandler<FuelPump.NozzleStatusChangedArgs> UpdateNozzleStatus;
 
@@ -241,6 +242,7 @@ namespace ASFuelControl.Windows.Threads
 
             Tank.TankWorkFlow workFlow = new Tank.TankWorkFlow(tank);
             workFlow.FillingCompleted += new EventHandler<Tank.TankFillingEventArgs>(workFlow_FillingCompleted);
+            workFlow.FillingOperationChanged += new EventHandler<Common.Sales.TankFillingOperationEventArgs>(workFlow_FillingOperationChanged);
             //workFlow.AlarmRaised += new EventHandler<WorkFlow.AlarmRaisedEventArgs>(workFlow_AlarmRaised);
             workFlow.Controller = controller;
             //workFlow.QueryAlarmResolved += new EventHandler<WorkFlow.QueryAlarmResolvedArgs>(workFlow_QueryAlarmResolved);
@@ -333,6 +335,31 @@ namespace ASFuelControl.Windows.Threads
             if (workFlow == null)
                 return;
             workFlow.RestorePendingFillingDataFromTank();
+        }
+
+        public void RestoreTankFillingOperation(Common.Sales.TankFillingOperation operation)
+        {
+            if (operation == null)
+            {
+                throw new ArgumentNullException("operation");
+            }
+            ASFuelControl.Tank.TankWorkFlow workFlow = this.tankWorkFlows.Where(t => t.Tank.TankId == operation.TankId).FirstOrDefault();
+            if (workFlow == null)
+            {
+                string message = string.Format("No tank workflow was found for tank {0}.", operation.TankId);
+                throw new InvalidOperationException(message);
+            }
+            workFlow.RestoreOperation(operation);
+        }
+
+        public void AdoptPersistedTankFillingOperation(Guid tankId, Guid operationId)
+        {
+            ASFuelControl.Tank.TankWorkFlow workFlow = this.tankWorkFlows.Where(t => t.Tank.TankId == tankId).FirstOrDefault();
+            if (workFlow == null)
+            {
+                return;
+            }
+            workFlow.AdoptPersistedOperation(operationId);
         }
 
         /// <summary>
@@ -817,9 +844,9 @@ namespace ASFuelControl.Windows.Threads
                                                 tank.TankStatus = Common.Enumerators.TankStatusEnum.Idle;
 
                                         }
+                                        workFlow.SetValues(values);
                                         if (this.TankValuesAvaliable != null)
                                             this.TankValuesAvaliable(this, new TankValuesEventArgs(tank.TankId, values));
-                                        workFlow.SetValues(values);
                                     }
 
                                 }
@@ -1092,6 +1119,11 @@ namespace ASFuelControl.Windows.Threads
                 return;
             }
 
+            if (filling.OperationId != Guid.Empty && this.fillingsToProcess.Any(item => item.OperationId == filling.OperationId))
+            {
+                return;
+            }
+
             this.PersistFilling(filling);
             this.fillingsToProcess.Enqueue(filling);
         }
@@ -1107,9 +1139,16 @@ namespace ASFuelControl.Windows.Threads
                 if (!Directory.Exists(folder))
                     Directory.CreateDirectory(folder);
 
-                string fileName = Path.Combine(folder, string.Format("TankFilling_{0:yyyyMMddHHmmssfff}_{1}.json", DateTime.Now, Guid.NewGuid()));
-                string json = Newtonsoft.Json.JsonConvert.SerializeObject(filling);
-                File.WriteAllText(fileName, json, Encoding.UTF8);
+                Guid fileId = filling.OperationId == Guid.Empty ? Guid.NewGuid() : filling.OperationId;
+                string fillingFileName = string.Format("TankFilling_{0}.json", fileId);
+                string fileName = Path.Combine(folder, fillingFileName);
+                if (!File.Exists(fileName))
+                {
+                    string temporaryFileName = fileName + ".tmp";
+                    string json = Newtonsoft.Json.JsonConvert.SerializeObject(filling);
+                    File.WriteAllText(temporaryFileName, json, Encoding.UTF8);
+                    File.Move(temporaryFileName, fileName);
+                }
                 this.persistedFillingsToProcess.TryAdd(filling, fileName);
             }
             catch (Exception ex)
@@ -1128,16 +1167,33 @@ namespace ASFuelControl.Windows.Threads
 
                 foreach (string fileName in Directory.GetFiles(folder, "TankFilling_*.json").OrderBy(f => f))
                 {
-                    if (this.persistedFillingsToProcess.Values.Contains(fileName))
-                        continue;
+                    try
+                    {
+                        if (this.persistedFillingsToProcess.Values.Contains(fileName))
+                        {
+                            continue;
+                        }
 
-                    string json = File.ReadAllText(fileName, Encoding.UTF8);
-                    Common.Sales.TankFillingData filling = Newtonsoft.Json.JsonConvert.DeserializeObject<Common.Sales.TankFillingData>(json);
-                    if (filling == null)
-                        continue;
+                        string json = File.ReadAllText(fileName, Encoding.UTF8);
+                        Common.Sales.TankFillingData filling = Newtonsoft.Json.JsonConvert.DeserializeObject<Common.Sales.TankFillingData>(json);
+                        if (filling == null)
+                        {
+                            Logging.Logger.Instance.LogToFile("TankFilling Queue Load", "Empty filling data in " + fileName);
+                            continue;
+                        }
+                        bool duplicateOperation = filling.OperationId != Guid.Empty && this.fillingsToProcess.Any(item => item.OperationId == filling.OperationId);
+                        if (duplicateOperation)
+                        {
+                            continue;
+                        }
 
-                    this.persistedFillingsToProcess.TryAdd(filling, fileName);
-                    this.fillingsToProcess.Enqueue(filling);
+                        this.persistedFillingsToProcess.TryAdd(filling, fileName);
+                        this.fillingsToProcess.Enqueue(filling);
+                    }
+                    catch (Exception fileException)
+                    {
+                        Logging.Logger.Instance.LogToFile("TankFilling Queue Load " + fileName, fileException);
+                    }
                 }
             }
             catch (Exception ex)
@@ -1183,6 +1239,15 @@ namespace ASFuelControl.Windows.Threads
             this.EnqueueFilling(e.Data);
             if (this.TankFillingAvaliable != null)
                 this.TankFillingAvaliable(this, new EventArgs());
+        }
+
+        void workFlow_FillingOperationChanged(object sender, Common.Sales.TankFillingOperationEventArgs e)
+        {
+            if (this.TankFillingOperationChanged == null)
+            {
+                throw new InvalidOperationException("No durable tank filling operation handler is configured.");
+            }
+            this.TankFillingOperationChanged(this, e);
         }
 
         void workFlow_NozzleStatusChanged(object sender, FuelPump.NozzleStatusChangedArgs e)

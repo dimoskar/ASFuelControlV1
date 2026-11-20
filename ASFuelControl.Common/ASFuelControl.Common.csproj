@@ -98,6 +98,7 @@
     </Compile>
     <Compile Include="Sales\SaleData.cs" />
     <Compile Include="Sales\TankFillingData.cs" />
+    <Compile Include="Sales\TankFillingOperation.cs" />
     <Compile Include="Sales\TankSaleData.cs" />
     <Compile Include="StringExtensions.cs" />
     <Compile Include="Tank.cs" />

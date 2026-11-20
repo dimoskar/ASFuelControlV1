@@ -19,6 +19,9 @@ namespace ASFuelControl.VirtualDevices
         private bool fillingFinished = false;
         private bool initializeExtraction = false;
         private bool extractionFinished = false;
+        private bool fillingOperationRecoveryPending = false;
+        private bool fillingOperationHasError = false;
+        private bool manualCompletionRequested = false;
 
         #endregion
 
@@ -29,6 +32,58 @@ namespace ASFuelControl.VirtualDevices
         public Guid InvoiceTypeId { set; get; }
         public Guid VehicleId { set; get; }
         public Guid FillingFuelTypeId { set; get; }
+        public Guid FillingOperationId { set; get; }
+
+        public bool FillingOperationRecoveryPending
+        {
+            set
+            {
+                if (this.fillingOperationRecoveryPending == value)
+                {
+                    return;
+                }
+                this.fillingOperationRecoveryPending = value;
+                this.OnPropertyChanged(this, "FillingOperationRecoveryPending");
+            }
+            get
+            {
+                return this.fillingOperationRecoveryPending;
+            }
+        }
+
+        public bool FillingOperationHasError
+        {
+            set
+            {
+                if (this.fillingOperationHasError == value)
+                {
+                    return;
+                }
+                this.fillingOperationHasError = value;
+                this.OnPropertyChanged(this, "FillingOperationHasError");
+            }
+            get
+            {
+                return this.fillingOperationHasError;
+            }
+        }
+
+        public bool ManualCompletionRequested
+        {
+            set
+            {
+                if (this.manualCompletionRequested == value)
+                {
+                    return;
+                }
+                this.manualCompletionRequested = value;
+                this.OnPropertyChanged(this, "ManualCompletionRequested");
+            }
+            get
+            {
+                return this.manualCompletionRequested;
+            }
+        }
 
         public decimal LastCalculatedStart { set; get; }
 

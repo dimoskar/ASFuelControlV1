@@ -119,6 +119,14 @@ namespace ASFuelControl.Windows.UI.Controls
             this.labelFuelTypeDesc.Text = this.tank.FuelTypeDescription;
             this.labelSerial.Text = this.tank.SerialNumber;
             this.labelStatus.Text = Properties.Resources.ResourceManager.GetString("TankStatusEnum_" + tank.TankStatus.ToString());
+            if (this.Tank.FillingOperationHasError)
+            {
+                this.labelStatus.Text = "ΣΦΑΛΜΑ ΠΑΡΑΛΑΒΗΣ - " + this.labelStatus.Text;
+            }
+            else if (this.Tank.FillingOperationRecoveryPending)
+            {
+                this.labelStatus.Text = "ΑΝΑΚΤΗΣΗ - " + this.labelStatus.Text;
+            }
             if (tank.TankStatus == Common.Enumerators.TankStatusEnum.Offline)
             {
                 this.tankGauge1.StateColor = Color.Black;
@@ -140,7 +148,7 @@ namespace ASFuelControl.Windows.UI.Controls
             {
                 this.btnFillingStart.Enabled = false;
                 this.btnFillingCancel.Enabled = true;
-                this.btnFillingEnd.Enabled = false;
+                this.btnFillingEnd.Enabled = this.Tank.FillingOperationRecoveryPending;
             }
             else if (this.Tank.TankStatus == Common.Enumerators.TankStatusEnum.Filling || this.Tank.TankStatus == Common.Enumerators.TankStatusEnum.FuelExtraction)
             {
@@ -152,7 +160,7 @@ namespace ASFuelControl.Windows.UI.Controls
             {
                 this.btnFillingStart.Enabled = false;
                 this.btnFillingCancel.Enabled = false;
-                this.btnFillingEnd.Enabled = false;
+                this.btnFillingEnd.Enabled = this.Tank.FillingOperationRecoveryPending;
             }
             else
             {
@@ -321,6 +329,18 @@ namespace ASFuelControl.Windows.UI.Controls
 
         private void btnFillingEnd_Click(object sender, EventArgs e)
         {
+            if (this.Tank.FillingOperationRecoveryPending)
+            {
+                string message = this.Tank.FillingOperationHasError ? "Παρουσιάστηκε σφάλμα κατά την αποθήκευση της παραλαβής. Να γίνει νέα προσπάθεια ολοκλήρωσης με τις αποθηκευμένες μετρήσεις;" : "Η παραλαβή ανακτήθηκε από τη βάση δεδομένων. Να δηλωθεί ως ολοκληρωμένη με τις τρέχουσες μετρήσεις της δεξαμενής;";
+                string title = this.Tank.FillingOperationHasError ? "Χειροκίνητη ολοκλήρωση παραλαβής" : "Ολοκλήρωση ανακτημένης παραλαβής";
+                DialogResult result = Telerik.WinControls.RadMessageBox.Show(message, title, MessageBoxButtons.YesNo, Telerik.WinControls.RadMessageIcon.Question);
+                if (result != DialogResult.Yes)
+                {
+                    return;
+                }
+                this.Tank.ManualCompletionRequested = true;
+                return;
+            }
             if (this.tank.TankStatus == Common.Enumerators.TankStatusEnum.Filling)
                 this.Tank.FillingFinished = true;
             else if (this.tank.TankStatus == Common.Enumerators.TankStatusEnum.FuelExtraction)
