@@ -197,7 +197,7 @@ namespace ASFuelControl.FuelPump
             if (nozzle == null)
                 return;
 
-            if (sale.TotalizerStart == sale.TotalizerEnd)
+            if (sale.HasZeroMeterMovement)
             {
                 return;
             }
@@ -226,6 +226,9 @@ namespace ASFuelControl.FuelPump
         public void SetValues(object _values)
         {
             Common.FuelPointValues values = _values as Common.FuelPointValues;
+            var previousWorkingNozzle = this.Dispenser.TargetStatus == Common.Enumerators.FuelPointStatusEnum.Work
+                ? this.Dispenser.ActiveNozzle ?? this.Dispenser.LastActiveNozzle
+                : null;
             
             //if(values.CurrentVolume > 0 && values.CurrentSalePrice > 0)
             //{
@@ -264,9 +267,11 @@ namespace ASFuelControl.FuelPump
                 nz = this.Dispenser.LastActiveNozzle;
             if (nz != null)
             {
-                /////////nz.CurrentSaleUnitPrice = values.CurrentSalePrice;
-                nz.CurrentSaleTotalPrice = values.CurrentPriceTotal;
-                nz.CurrentSaleTotalVolume = values.CurrentVolume;
+                bool continuingSale = values.Status == Common.Enumerators.FuelPointStatusEnum.Work && nz == previousWorkingNozzle;
+                if (!continuingSale || values.CurrentPriceTotal != 0 || nz.CurrentSaleTotalPrice <= 0)
+                    nz.CurrentSaleTotalPrice = values.CurrentPriceTotal;
+                if (!continuingSale || values.CurrentVolume != 0 || nz.CurrentSaleTotalVolume <= 0)
+                    nz.CurrentSaleTotalVolume = values.CurrentVolume;
 
                 //if (values.CurrentVolume > 3)
                 //    this.Controller.HaltDispenser(nz.ParentDispenser.ChannelId, nz.ParentDispenser.AddressId);
@@ -307,7 +312,7 @@ namespace ASFuelControl.FuelPump
 
         public void CloseSale(Common.Sales.SaleData sale)
         {
-            if(sale == null)
+            if (sale == null || sale.HasZeroMeterMovement)
                 return;
             VirtualDevices.VirtualNozzle nozzle = this.Dispenser.Nozzles.Where(n => n.NozzleId == sale.NozzleId).FirstOrDefault();
             if (nozzle == null)
@@ -392,14 +397,19 @@ namespace ASFuelControl.FuelPump
             }
         }
 
+        private VirtualDevices.VirtualNozzle deferredAuthorization;
+
         private void AuthorizeSale()
         {
             if (DateTime.Now.Hour == 23 && DateTime.Now.Minute >= 50)
                 return;
             if (this.Dispenser.DeviceLocked)
                 return;
-            if (this.Dispenser.HasInvalidSale)
+            if (this.Dispenser.DeliveryAuthorization != Common.DeliveryAuthorizationState.Available)
+            {
+                deferredAuthorization = this.Dispenser.ActiveNozzle;
                 return;
+            }
             if (this.CurrentShiftId == Guid.Empty)
                 return;
             if (this.Dispenser.FleetSales)
@@ -421,10 +431,10 @@ namespace ASFuelControl.FuelPump
                     {
                         if (this.Dispenser.ActiveNozzle.NozzleOfficialNumber != this.Dispenser.CurrentVendingMachineSale.NozzleId)
                             return;
-                        this.Controller.AuthorizeDispenser(this.Dispenser.ChannelId, this.Dispenser.AddressId);
                     }
-                    else
-                        this.Controller.AuthorizeDispenser(this.Dispenser.ChannelId, this.Dispenser.AddressId);
+                    bool authorized = this.Controller.AuthorizeDispenser(this.Dispenser.ChannelId, this.Dispenser.AddressId);
+                    if (!authorized && this.Dispenser.DeliveryAuthorization != Common.DeliveryAuthorizationState.Available)
+                        deferredAuthorization = this.Dispenser.ActiveNozzle;
                 }
             }
         }
@@ -919,6 +929,18 @@ namespace ASFuelControl.FuelPump
         {
             lock (this)
             {
+                if (deferredAuthorization != null)
+                {
+                    if (Process.CurrentState != nozzleState || Dispenser.TargetStatus != Common.Enumerators.FuelPointStatusEnum.Nozzle ||
+                        Dispenser.ActiveNozzle != deferredAuthorization || deferredAuthorization.Status == Common.Enumerators.NozzleStateEnum.Locked)
+                        deferredAuthorization = null;
+                    else if (Dispenser.DeliveryAuthorization == Common.DeliveryAuthorizationState.Available)
+                    {
+                        deferredAuthorization = null;
+                        if (StatusCheck(Common.Enumerators.FuelPointStatusEnum.Nozzle))
+                            AuthorizeSale();
+                    }
+                }
                 if (!this.Dispenser.HasChanges && this.Process.CurrentState != this.initializeSaleState)
                     return;
                 foreach (StateTransition transition in this.Process.Transitions)

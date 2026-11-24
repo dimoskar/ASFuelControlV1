@@ -51,10 +51,13 @@ namespace ASFuelControl.Windows.Threads
             {
                 return;
             }
+            bool released;
             lock (ExcludeInvoices)
             {
-                ExcludeInvoices.Remove(invoiceId);
+                released = ExcludeInvoices.Remove(invoiceId);
             }
+            if (released)
+                Data.Implementation.OutboundWorkCoordinator.NotifyInvoiceReady();
         }
 
         private static Guid[] ExcludedInvoiceSnapshot()
@@ -1265,6 +1268,16 @@ namespace ASFuelControl.Windows.Threads
             return result;
         }
 
+        private IEnumerable<T> UntilNextInvoice<T>(IEnumerable<T> batch, long invoiceVersion)
+        {
+            foreach (T document in batch)
+            {
+                if (!agentRunning || invoiceVersion != Data.Implementation.OutboundWorkCoordinator.ReadyInvoiceVersion)
+                    yield break;
+                yield return document;
+            }
+        }
+
         private void ThreadRun()
         {
             oldInvoiceRunning = false;
@@ -1309,14 +1322,19 @@ namespace ASFuelControl.Windows.Threads
 
             // Repair local PDF archives that may be absent even though fiscal
             // processing and submission already completed successfully.
-            this.RestoreMissingRecentBalanceReports();
+            bool restoreBalanceReports = true;
 
             bool processInvoiceWork = true;
             bool processFiscalDocumentWork = true;
             int immediateInvoiceBacklogCycles = 0;
             int immediateFiscalDocumentBacklogCycles = 0;
+            long invoiceVersion = Data.Implementation.OutboundWorkCoordinator.ReadyInvoiceVersion;
             while (agentRunning)
             {
+                long latestInvoiceVersion = Data.Implementation.OutboundWorkCoordinator.ReadyInvoiceVersion;
+                if (latestInvoiceVersion != invoiceVersion)
+                    processInvoiceWork = true;
+                invoiceVersion = latestInvoiceVersion;
                 bool invoiceBatchMayHaveMore = false;
                 bool fiscalDocumentBatchMayHaveMore = false;
                 Guid[] myDataInvoices = null;
@@ -1363,7 +1381,6 @@ namespace ASFuelControl.Windows.Threads
                             {
                                 Logger.Instance.LogToFile("CheckAfterException", ex);
                                 System.Threading.Thread.Sleep(200);
-                                //continue;
                             }
                         }
                         bool sharedInvoicing = SharedInvoiceRuntime.ProtectsInvoices;
@@ -1454,7 +1471,8 @@ namespace ASFuelControl.Windows.Threads
                         invoiceBatchMayHaveMore = numberingBatchWasFull || signingBatchWasFull;
 
 
-                        foreach (Data.Invoice invoice in invoices)
+                        var scheduledInvoices = UntilNextInvoice(invoices, invoiceVersion);
+                        foreach (Data.Invoice invoice in scheduledInvoices)
                         {
                             try
                             {
@@ -1534,8 +1552,12 @@ namespace ASFuelControl.Windows.Threads
 
                         }
 
-                        if (processFiscalDocumentWork)
+                        if (processFiscalDocumentWork && invoiceVersion == Data.Implementation.OutboundWorkCoordinator.ReadyInvoiceVersion)
                         {
+                            if (restoreBalanceReports)
+                                restoreBalanceReports = !this.RestoreMissingRecentBalanceReports(invoiceVersion);
+                            if (invoiceVersion != Data.Implementation.OutboundWorkCoordinator.ReadyInvoiceVersion)
+                                continue;
 
                             //this.database.Refresh(Telerik.OpenAccess.RefreshMode.OverwriteChangesFromStore, qBalances);
                             //this.database.Refresh(Telerik.OpenAccess.RefreshMode.OverwriteChangesFromStore, qAlert);
@@ -1572,7 +1594,8 @@ namespace ASFuelControl.Windows.Threads
                                 tankFillingBatchWasFull;
                             fiscalDocumentBatchMayHaveMore = fiscalDocumentBatchWasFull;
 
-                            foreach (Data.Balance balance in balances)
+                            var scheduledBalances = UntilNextInvoice(balances, invoiceVersion);
+                            foreach (Data.Balance balance in scheduledBalances)
                             {
                                 try
                                 {
@@ -1592,7 +1615,8 @@ namespace ASFuelControl.Windows.Threads
                                 }
                             }
 
-                            foreach (Data.SystemEvent alert in alerts)
+                            var scheduledAlerts = UntilNextInvoice(alerts, invoiceVersion);
+                            foreach (Data.SystemEvent alert in scheduledAlerts)
                             {
                                 try
                                 {
@@ -1612,7 +1636,8 @@ namespace ASFuelControl.Windows.Threads
                             }
 
 
-                            foreach (Data.Titrimetry titrimetry in titriemetries)
+                            var scheduledTitrimetries = UntilNextInvoice(titriemetries, invoiceVersion);
+                            foreach (Data.Titrimetry titrimetry in scheduledTitrimetries)
                             {
                                 try
                                 {
@@ -1631,7 +1656,8 @@ namespace ASFuelControl.Windows.Threads
                                 }
                             }
 
-                            foreach (Data.TankFilling tankFilling in tankFillings)
+                            var scheduledFillings = UntilNextInvoice(tankFillings, invoiceVersion);
+                            foreach (Data.TankFilling tankFilling in scheduledFillings)
                             {
                                 try
                                 {
@@ -1652,7 +1678,7 @@ namespace ASFuelControl.Windows.Threads
                                 }
                             }
 
-                            if (closeSalesDate.Date < DateTime.Now.Date)
+                            if (invoiceVersion == Data.Implementation.OutboundWorkCoordinator.ReadyInvoiceVersion && closeSalesDate.Date < DateTime.Now.Date)
                             {
                                 CloseSales();
                             }
@@ -1677,6 +1703,12 @@ namespace ASFuelControl.Windows.Threads
                 //        thResendInvoices.Start();
                 //    }
                 //}
+                // Requery in a fresh context. Keep any interrupted fiscal work scheduled.
+                if (invoiceVersion != Data.Implementation.OutboundWorkCoordinator.ReadyInvoiceVersion)
+                {
+                    processInvoiceWork = true;
+                    continue;
+                }
                 bool continueInvoiceBacklogImmediately =
                     processInvoiceWork &&
                     invoiceBatchMayHaveMore &&
@@ -2396,7 +2428,7 @@ namespace ASFuelControl.Windows.Threads
             }
         }
 
-        private void RestoreMissingRecentBalanceReports()
+        private bool RestoreMissingRecentBalanceReports(long invoiceVersion)
         {
             try
             {
@@ -2410,6 +2442,8 @@ namespace ASFuelControl.Windows.Threads
 
                     foreach (Data.Balance balance in recentBalances)
                     {
+                        if (invoiceVersion != Data.Implementation.OutboundWorkCoordinator.ReadyInvoiceVersion)
+                            return false;
                         string archiveDirectory = Path.Combine(Environment.CurrentDirectory, "Ισοζύγια");
                         string archiveName = string.Format("Balance_{0:yyyyMMdd}.pdf", balance.StartDate.Date);
                         if (balance.StartDate.Date != balance.EndDate.Date &&
@@ -2445,6 +2479,7 @@ namespace ASFuelControl.Windows.Threads
             {
                 Logger.Instance.LogToFile("RestoreMissingRecentBalanceReports", ex);
             }
+            return true;
         }
 
         void SaveReport(Telerik.Reporting.Report report, string fileName)

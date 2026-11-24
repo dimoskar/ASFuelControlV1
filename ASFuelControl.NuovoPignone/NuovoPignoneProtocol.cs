@@ -321,11 +321,16 @@ namespace ASFuelControl.NuovoPignone
                             int nozzleForTotals = fp.Nozzles.Where(n => n.QueryTotals).Count();
                             if (nozzleForTotals > 0)
                             {
+                                bool meterReadFailed = false;
                                 foreach (Common.Nozzle nz in fp.Nozzles)
                                 {
                                     if (nz.QueryTotals)
                                     {
-                                        this.GetTotals(nz);
+                                        if (!this.GetTotals(nz))
+                                        {
+                                            meterReadFailed = true;
+                                            continue;
+                                        }
                                         System.Threading.Thread.Sleep(50);
 
                                         fp.Initialized = true;
@@ -335,9 +340,10 @@ namespace ASFuelControl.NuovoPignone
                                         }
                                     }
                                 }
-                                continue;
+                                if (!meterReadFailed)
+                                    continue;
                             }
-                            if (fp.QueryAuthorize)
+                            else if (fp.QueryAuthorize)
                             {
                                 if (this.AuthorizeFuelPoint(fp))
                                     fp.QueryAuthorize = false;
@@ -588,37 +594,14 @@ namespace ASFuelControl.NuovoPignone
                 waiting += 20;
             }
             byte[] response = new byte[this.serialPort.BytesToRead];
-            this.serialPort.Read(response, 0, this.serialPort.BytesToRead);
+            int received = response.Length == 0 ? 0 : this.serialPort.Read(response, 0, response.Length);
             if (System.IO.File.Exists(LogPath()))
             {
                 System.IO.File.AppendAllText(LogPath(), DateTime.Now.ToString("dd-MM HH:mm:ss.fff") + " " + BitConverter.ToString(response) + "\r\n");
             }
 
-            return evalTotals(nozzle, response);
+            return received == response.Length && VolumeTotalizerReply.TryApply(nozzle, upBuffer, response, true);
 
-        }
-        private bool evalTotals(Common.Nozzle nozzle, byte[] response)
-        {
-            //0A 87 00 FF 00 FF 00 FF 00 FF 25 DA 09 F6 = 2509,00
-
-
-            if (response.Length == 14)
-            {
-                string[] Vtotal = BitConverter.ToString(response).Split('-');
-                if (Vtotal[2] == "F0" || Vtotal[2] == "0F") { Vtotal[2] = "00"; }
-                if (Vtotal[4] == "F0" || Vtotal[4] == "0F") { Vtotal[4] = "00"; }
-                if (Vtotal[6] == "F0" || Vtotal[6] == "0F") { Vtotal[6] = "00"; }
-                if (Vtotal[8] == "F0" || Vtotal[8] == "0F") { Vtotal[8] = "00"; }
-                if (Vtotal[10] == "F0" || Vtotal[10] == "0F") { Vtotal[10] = "00"; }
-                if (Vtotal[12] == "F0" || Vtotal[12] == "0F") { Vtotal[12] = "00"; }
-                string volume = Vtotal[2] + Vtotal[4] + Vtotal[6] + Vtotal[8] + Vtotal[10] + Vtotal[12];
-
-                nozzle.TotalVolume = decimal.Parse(volume);
-                // nozzle.LastTotalVolume = 0;
-                return true;
-            }
-            else
-                return false;
         }
         #endregion
 

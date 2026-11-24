@@ -4,6 +4,8 @@ using System.Linq;
 using System.Text;
 using ASFuelControl.Common;
 
+using ASFuelControl.NuovoPignone;
+
 namespace ASFuelControl.NuovoPignoneV1
 {
     public class NuovoPignoneV1Protocol : Common.IFuelProtocol
@@ -159,6 +161,7 @@ namespace ASFuelControl.NuovoPignoneV1
 
                             if (nozzleForTotals > 0)
                             {
+                                bool meterReadFailed = false;
 
                                 foreach (Common.Nozzle nz in fp.Nozzles)
                                 {
@@ -166,11 +169,13 @@ namespace ASFuelControl.NuovoPignoneV1
                                     if (nz.QueryTotals)
                                     {   //25510 38444      ===>  301
 
-                                        this.GetTotals(nz);
+                                        if (this.GetTotals(nz) == null)
+                                        {
+                                            meterReadFailed = true;
+                                            continue;
+                                        }
 
                                         System.Threading.Thread.Sleep(15);
-
-
 
                                         if ((bool)(fp.GetExtendedProperty("iNeedDisplay", true)))
                                         {
@@ -192,21 +197,16 @@ namespace ASFuelControl.NuovoPignoneV1
 
                                         }
 
-
-
                                     }
 
                                 }
 
-
-
-                                continue;
+                                if (!meterReadFailed)
+                                    continue;
 
                             }
 
-
-
-                            if (fp.QueryAuthorize)
+                            else if (fp.QueryAuthorize)
                             {
 
                                 if (this.AuthorizeFuelPoint(fp))
@@ -505,47 +505,6 @@ namespace ASFuelControl.NuovoPignoneV1
             return Buffer;
         }
 
-        private Common.Nozzle evalTotals(Common.Nozzle nozzle, byte[] response)
-        {
-
-
-            //string[] parms = BitConverter.ToString(response).Split('-');
-            //for (int i = 1; i < 7; i++)
-            //{
-            //    if (StringToByteArray(parms[2 * i])[0] + StringToByteArray(parms[2 * i + 1])[0] != 255)
-            //    {
-            //        throw new Exception("evalTotals() Failed");
-            //    }
-
-            //}
-
-            //string volume = parms[2] + parms[4] + parms[6] + parms[8] + parms[10] + parms[12];
-            //nozzle.TotalVolume = decimal.Parse(volume);
-            //return nozzle;
-            try
-            {
-                if (response.Length == 14)
-                {
-                    string[] Vtotal = BitConverter.ToString(response).Split('-');
-                    if (Vtotal[2] == "F0" || Vtotal[2] == "0F") { Vtotal[2] = "00"; }
-                    if (Vtotal[4] == "F0" || Vtotal[4] == "0F") { Vtotal[4] = "00"; }
-                    if (Vtotal[6] == "F0" || Vtotal[6] == "0F") { Vtotal[6] = "00"; }
-                    if (Vtotal[8] == "F0" || Vtotal[8] == "0F") { Vtotal[8] = "00"; }
-                    if (Vtotal[10] == "F0" || Vtotal[10] == "0F") { Vtotal[10] = "00"; }
-                    if (Vtotal[12] == "F0" || Vtotal[12] == "0F") { Vtotal[12] = "00"; }
-                    string volume = Vtotal[2] + Vtotal[4] + Vtotal[6] + Vtotal[8] + Vtotal[10] + Vtotal[12];
-                    nozzle.TotalVolume = decimal.Parse(volume);
-                }
-            }
-            catch
-            {
-            }
-            return nozzle;
-        }
-
-
-
-
         private byte[] setPrices(int unitPrice, int id)
         {
 
@@ -703,16 +662,16 @@ namespace ASFuelControl.NuovoPignoneV1
             byte[] upBuffer = requestTotals(nozzle.ParentFuelPoint.Address);
             this.serialPort.Write(upBuffer, 0, upBuffer.Length);
             int waiting = 0;
-            while (this.serialPort.BytesToRead <= (int)responseLength.totals && waiting < 300)
+            while (this.serialPort.BytesToRead < (int)responseLength.totals && waiting < 300)
             {
                 System.Threading.Thread.Sleep(60); //15*4 = 70 [ NP 68ms response time]
                 waiting += 20;
             }
 
             byte[] response = new byte[this.serialPort.BytesToRead];
-            this.serialPort.Read(response, 0, this.serialPort.BytesToRead);
-            nozzle = evalTotals(nozzle, response);
-            return nozzle;
+            int received = response.Length == 0 ? 0 : this.serialPort.Read(response, 0, response.Length);
+            bool valid = received == response.Length && VolumeTotalizerReply.TryApply(nozzle, upBuffer, response, true);
+            return valid ? nozzle : null;
 
         }
         public Common.Nozzle GetDisplay(Common.Nozzle nozzle)

@@ -759,6 +759,7 @@ internal static class Program
             Equal(null,tim["invoice_header"]["other_delivery_note_header"]);
             Equal(null,tim["counterpart"]["address"]);
         });
+        Run("code 178 issues self-supply as 6.1 across all fiscal channels", SelfSupply);
         Run("code 160 self delivery accepts same VAT and reaches every channel as internal 9.3", () => {
             var i = Invoice(new Fixture { OfficialCode = 160, SameVat = true });
             i.InvoiceType.NeedsVehicle = true;
@@ -859,6 +860,60 @@ internal static class Program
         Company = new CompanySettings { CompanyTaxId = "000000000", CompanyBranch = "0", CompanyName = "SYNTHETIC ISSUER", CompanyEmail = "issuer@example.invalid", CompanyAddress = "Issuer Road 10", CompanyCity = "Test City", CompanyZipCode = "10000" },
         Countries = new[] { new CountryInput { CountryCode = "GR", IsEu = true }, new CountryInput { CountryCode = "BG", IsEu = true }, new CountryInput { CountryCode = "DE", IsEu = true }, new CountryInput { CountryCode = "US", IsEu = false } }
     };
+    static void SelfSupply()
+    {
+        var fixture = new Fixture { OfficialCode = 178, SameVat = true };
+        var invoice = Invoice(fixture);
+        invoice.SupplyNumber = "825918232018";
+        var context = Context();
+        var model = Mapper.Build(invoice, context);
+        Equal("6.1", model.InvoiceHeader.InvoiceType);
+        Equal(null, model.CounterPart);
+        Equal("category1_6", model.InvoiceDetails[0].IncomeClassification.ClassificationCategory);
+        Equal("E3_595", model.InvoiceDetails[0].IncomeClassification.ClassificationType);
+        Equal(124m, model.InvoiceSummary.TotalGrossValue);
+
+        var resolver = new InvoiceTypeResolver();
+        var factory = new InvoiceAdapterFactory(resolver);
+        var direct = factory.CreatePayloadMapper(InvoiceProviderCatalog.MyDataKey);
+        var xmlPayload = direct.Serialize(model, invoice.InvoiceId);
+        CheckSelfSupplyXml(xmlPayload);
+
+        var timologia = factory.CreatePayloadMapper(InvoiceProviderCatalog.ITimologiaKey);
+        var timologiaPayload = timologia.Serialize(model, invoice.InvoiceId);
+        var timologiaJson = JObject.Parse(timologiaPayload);
+        Equal("6.1", (string)timologiaJson["invoice_header"]["invoice_type"]);
+        Equal(null, timologiaJson["counterpart"]);
+
+        var ilyda = factory.CreatePayloadMapper(InvoiceProviderCatalog.DirectIlydaKey);
+        var ilydaPayload = ilyda.Serialize(model, invoice.InvoiceId);
+        var ilydaJson = JObject.Parse(ilydaPayload);
+        var support = ilydaJson["additionalSupportDocs"].Single(document => (string)document["description"] == "##InvoicesDoc##");
+        var embedded = Convert.FromBase64String((string)support["reference"]);
+        var ilydaXml = System.Text.Encoding.UTF8.GetString(embedded);
+        CheckSelfSupplyXml(ilydaXml);
+
+        invoice.Trader.TaxRegistrationNumber = "111111111";
+        Throws(RejectDifferentTaxpayer);
+
+        void RejectDifferentTaxpayer()
+        {
+            Mapper.Build(invoice, context);
+        }
+    }
+
+    static void CheckSelfSupplyXml(string payload)
+    {
+        var xml = XDocument.Parse(payload);
+        var type = xml.Descendants().Single(element => element.Name.LocalName == "invoiceType").Value;
+        var counterpartCount = xml.Descendants().Count(element => element.Name.LocalName == "counterpart");
+        var classifications = xml.Descendants().Where(element => element.Name.LocalName == "classificationType").ToArray();
+        Equal("6.1", type);
+        Equal(0, counterpartCount);
+        Equal(2, classifications.Length);
+        Equal(true, classifications.All(element => element.Value == "E3_595"));
+    }
+
     static Entity Invoice(Fixture f = null, MappingContext c = null)
     {
         f = f ?? new Fixture();

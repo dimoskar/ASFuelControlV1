@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using Exedron.Invoicing.Core;
 using Newtonsoft.Json;
@@ -239,6 +241,11 @@ namespace ASFuelControl.Invoicing.Persistence
                 replacementSnapshot == null || replacementSnapshot.Length == 0)
                 throw new ArgumentException("Both workflow snapshots are required.");
             return database.Locked(lease,(held,tx) => {
+                var entries = database.Load(held, tx, nameof(FiscalJournalFamily.Submission));
+                var submissions = entries.Select(entry => new FiscalAttemptEvidence(entry)).ToArray();
+                var blocker = FindIssueDateReissueBlocker(lease.Document.DocumentId, submissions, releaseSignedRequest);
+                if (blocker != null)
+                    throw new InvalidOperationException("An unresolved fiscal attempt still blocks issue-date reissuance: " + blocker.Family + " / " + blocker.State + ".");
                 using (var command = SqlFiscalDatabase.Command(held.Connection,tx,
                     SqlStatements.ReplaceWorkflowForIssueDateReissue,
                     "@id",lease.Document.DocumentId,"@expected",expectedSnapshot,
@@ -248,6 +255,73 @@ namespace ASFuelControl.Invoicing.Persistence
                     "@releaseSigned",releaseSignedRequest)) command.ExecuteNonQuery();
                 return replacementSnapshot;
             });
+        }
+
+        public static FiscalAttemptEvidence FindIssueDateReissueBlocker(Guid invoiceId,
+            FiscalAttemptEvidence[] entries, bool releaseSignedRequest)
+        {
+            var ordinaryBlocker = entries.FirstOrDefault(entry => entry.Family == nameof(FiscalJournalFamily.Submission)
+                ? entry.State != "Rejected" && entry.State != "RetryAuthorized"
+                : !(releaseSignedRequest && entry.Family == nameof(FiscalJournalFamily.Signing) && entry.State == "Signed"));
+            if (ordinaryBlocker != null)
+                return ordinaryBlocker;
+
+            var authorized = entries.Where(entry => entry.Family == nameof(FiscalJournalFamily.Submission) && entry.State == "RetryAuthorized")
+                .ToDictionary(entry => entry.AttemptId);
+            if (authorized.Count == 0)
+                return null;
+
+            var resolved = new HashSet<Guid>();
+            foreach (var rejected in entries.Where(entry => entry.Family == nameof(FiscalJournalFamily.Submission) && entry.State == "Rejected"))
+            {
+                var child = rejected;
+                while (child.OriginalAttemptId.HasValue && authorized.TryGetValue(child.OriginalAttemptId.Value, out var original) &&
+                    !resolved.Contains(original.AttemptId) && IsSameStableInvoiceRetry(original, child, invoiceId))
+                {
+                    resolved.Add(original.AttemptId);
+                    child = original;
+                }
+            }
+            return authorized.Values.FirstOrDefault(entry => !resolved.Contains(entry.AttemptId));
+        }
+
+        private static bool IsSameStableInvoiceRetry(FiscalAttemptEvidence original, FiscalAttemptEvidence child, Guid invoiceId)
+        {
+            if (original.Operation != "Issue" || child.Operation != original.Operation || child.Scope != original.Scope)
+                return false;
+
+            try
+            {
+                var source = JObject.Parse(original.SnapshotJson);
+                var retry = JObject.Parse(child.SnapshotJson);
+                var authorization = source["OperatorResendAuthorization"];
+                Guid authorizedAttempt;
+                var previousState = (string)authorization?["PreviousState"];
+                if ((Guid?)source["InvoiceId"] != invoiceId || (Guid?)retry["InvoiceId"] != invoiceId ||
+                    (int?)authorization?["Version"] != 1 ||
+                    !Guid.TryParse((string)authorization?["PreviousAttemptId"], out authorizedAttempt) || authorizedAttempt != original.AttemptId ||
+                    (previousState != "Unknown" && previousState != "Sending"))
+                    return false;
+
+                var originalContext = JObject.Parse((string)source["RoutingContext"] ?? "{}");
+                var retryContext = JObject.Parse((string)retry["RoutingContext"] ?? "{}");
+                var providerKey = (string)originalContext["Route"]?["ProviderKey"];
+                if (string.IsNullOrWhiteSpace(providerKey) ||
+                    !original.Scope.StartsWith(providerKey + "|", StringComparison.Ordinal) ||
+                    !(originalContext["Identity"] is JObject) || !JToken.DeepEquals(originalContext, retryContext))
+                    return false;
+
+                // iTimologia also carries the stable InvoiceId on the wire.
+                // For destinations keyed by the fiscal payload, require exactly the same request.
+                if (providerKey == InvoiceProviderCatalog.ITimologiaKey)
+                    return true;
+                return (providerKey == InvoiceProviderCatalog.DirectIlydaKey || providerKey == InvoiceProviderCatalog.MyDataKey) &&
+                    !string.IsNullOrWhiteSpace(original.RequestSha256) && original.RequestSha256 == child.RequestSha256;
+            }
+            catch (Exception exception) when (exception is JsonException || exception is ArgumentException || exception is InvalidCastException || exception is FormatException)
+            {
+                return false;
+            }
         }
         private static void RequireInvoice(IFiscalDocumentLease lease)
         {

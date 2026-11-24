@@ -57,6 +57,25 @@ namespace ASFuelControl.Windows.UI.Controls
             InitializeComponent();
             this.Load += new EventHandler(DispenserControl_Load);
             this.Resize += new EventHandler(DispenserControl_Resize);
+            this.labelStatus.Click += RetryDeliveryClose;
+        }
+
+        private Common.IPendingDeliveryRecovery GetDeliveryRecovery()
+        {
+            return dispenser == null ? null : dispenser.Controller as Common.IPendingDeliveryRecovery;
+        }
+
+        private void RetryDeliveryClose(object sender, EventArgs e)
+        {
+            var recovery = GetDeliveryRecovery();
+            if (recovery == null || !recovery.CanRetryClose(dispenser.ChannelId, dispenser.AddressId))
+                return;
+            string message = dispenser.DeliveryAuthorization == Common.DeliveryAuthorizationState.MeterUnavailable
+                ? "Ο τελικός μετρητής δεν είναι διαθέσιμος. Να ζητηθεί νέα ανάγνωση;"
+                : "Να επαναληφθεί ο έλεγχος κλεισίματος της πώλησης;";
+            var answer = MessageBox.Show(this, message, "Έλεγχος κλεισίματος πώλησης", MessageBoxButtons.YesNo);
+            if (answer == DialogResult.Yes)
+                recovery.RetryClose(dispenser.ChannelId, dispenser.AddressId);
         }
 
         void DispenserControl_Load(object sender, EventArgs e)
@@ -192,7 +211,33 @@ namespace ASFuelControl.Windows.UI.Controls
                 return;
             }
 
-            this.labelStatus.Text = Properties.Resources.ResourceManager.GetString("FuelPointStatusEnum_" + this.dispenser.Status.ToString());
+            var displayStatus = this.dispenser.Status;
+            if ((displayStatus == Common.Enumerators.FuelPointStatusEnum.Offline || displayStatus == Common.Enumerators.FuelPointStatusEnum.Idle) &&
+                this.dispenser.TargetStatus == Common.Enumerators.FuelPointStatusEnum.Close &&
+                this.dispenser.Controller != null && this.dispenser.Controller.IsConnected)
+                displayStatus = Common.Enumerators.FuelPointStatusEnum.Close;
+            string statusResource = "FuelPointStatusEnum_" + displayStatus;
+            this.labelStatus.Text = Properties.Resources.ResourceManager.GetString(statusResource);
+            var recovery = GetDeliveryRecovery();
+            bool retry = recovery != null && recovery.CanRetryClose(dispenser.ChannelId, dispenser.AddressId);
+            var authorization = dispenser.DeliveryAuthorization;
+            this.labelStatus.Cursor = retry ? Cursors.Hand : Cursors.Default;
+            if (retry)
+                this.labelStatus.Text = "Έλεγχος πώλησης ↻";
+            string detail = "";
+            if (authorization == Common.DeliveryAuthorizationState.MeterUnavailable)
+            {
+                this.labelStatus.Text = "Χωρίς μετρητή";
+                detail = "Ο τελικός μετρητής δεν είναι διαθέσιμος. Η έγκριση της επόμενης πώλησης εκκρεμεί.";
+                if (retry)
+                    detail += " Πατήστε για επανέλεγχο.";
+            }
+            else if (authorization == Common.DeliveryAuthorizationState.WaitingForSaleSave)
+            {
+                this.labelStatus.Text = "Αποθήκευση";
+                detail = "Αναμονή αποθήκευσης της προηγούμενης πώλησης.";
+            }
+            this.toolTip1.SetToolTip(this.labelStatus, detail);
             if (this.dispenser.ActiveNozzle != null)
             {
                 this.labelFuelType.Text = this.dispenser.ActiveNozzle.FuelTypeDescription;
@@ -268,7 +313,7 @@ namespace ASFuelControl.Windows.UI.Controls
                     this.labelFuelType.Text = "-";
                     this.labelNozzleNumber.Text = "-";
                 }
-                if(this.dispenser.Status == Common.Enumerators.FuelPointStatusEnum.Offline)
+                if(displayStatus == Common.Enumerators.FuelPointStatusEnum.Offline)
                     this.panel1.BackColor = Color.DarkOrange;//.FromArgb(255, 233, 82, 65);
                 else if (this.dispenser.Status == Common.Enumerators.FuelPointStatusEnum.Error)
                     this.panel1.BackColor = Color.DarkRed;//.FromArgb(255, 233, 82, 65);

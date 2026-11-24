@@ -22,7 +22,7 @@ namespace Exedron.Invoicing.Adapters
             var movementOnly = type == "9.1" || type == "9.2" || type == "9.3" || type == "10.1";
             if ((invoice.TaxesTotals ?? new TaxesTotal[0]).Length != 0 || h.SelfPricing || h.VATPaymentSuspension || (h.ExchangeRate != 0 && h.ExchangeRate != 1))
                 throw new InvalidOperationException("Ilyda: Η τρέχουσα διασύνδεση δεν υποστηρίζει πρόσθετους φόρους, αυτοτιμολόγηση, αναστολή ΦΠΑ ή μετατροπή νομίσματος.");
-            if (!new[] { "1.1", "1.2", "1.3", "1.4", "1.6", "2.1", "2.2", "2.3", "5.1", "5.2", "11.1", "11.2", "11.4", "9.1", "9.2", "9.3", "10.1" }.Contains(type))
+            if (!new[] { "1.1", "1.2", "1.3", "1.4", "1.6", "2.1", "2.2", "2.3", "5.1", "5.2", "6.1", "11.1", "11.2", "11.4", "9.1", "9.2", "9.3", "10.1" }.Contains(type))
                 throw new InvalidOperationException("Ilyda: Μη υποστηριζόμενος τύπος παραστατικού: " + type);
             if (h.IssueDate == default(DateTime) || string.IsNullOrWhiteSpace(h.AA) || string.IsNullOrWhiteSpace(h.Series))
                 throw new InvalidOperationException("Ilyda: Απαιτούνται ημερομηνία, σειρά και αριθμός.");

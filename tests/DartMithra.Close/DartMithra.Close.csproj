@@ -1,0 +1,35 @@
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>DartMithra.Close.Tests</AssemblyName>
+    <TargetFrameworkVersion>v4.6</TargetFrameworkVersion>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Data" />
+    <ProjectReference Include="..\..\ASFuelControl.Common\ASFuelControl.Common.csproj"><Name>ASFuelControl.Common</Name></ProjectReference>
+    <Compile Include="..\..\ASFuelControl.DartMithra\Protocol.cs" />
+    <Compile Include="..\..\ASFuelControl.DartMithra\Commands.cs" />
+    <Compile Include="..\..\ASFuelControl.DartMithra\DeliveryClose.cs" />
+    <Compile Include="..\..\ASFuelControl.Data\Implementation\PendingDeliveryStore.cs" />
+    <ProjectReference Include="..\..\ASFuelControl.DartFalcon\ASFuelControl.DartFalcon.csproj"><Name>ASFuelControl.DartFalcon</Name></ProjectReference>
+    <ProjectReference Include="..\..\ASFuelControl.Teosis\ASFuelControl.Teosis.csproj"><Name>ASFuelControl.Teosis</Name></ProjectReference>
+    <Compile Include="SharedCloseTests.cs" />
+    <Compile Include="..\..\ASFuelControl.NuovoPignone\VolumeTotalizerReply.cs" />
+    <Compile Include="NuovoPignoneMeterTests.cs" />
+    <Compile Include="Program.cs" />
+    <Content Include="..\..\ASFuelControl.Windows\DBScripts\UpdateDatabase70.sql">
+      <Link>UpdateDatabase70.sql</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\ASFuelControl.Windows\DBScripts\UpdateDatabase71.sql">
+      <Link>UpdateDatabase71.sql</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\ASFuelControl.Windows\DBScripts\CreateDatabase.sql">
+      <Link>CreateDatabase.sql</Link><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

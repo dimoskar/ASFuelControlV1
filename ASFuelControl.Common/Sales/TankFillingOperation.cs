@@ -19,6 +19,27 @@ namespace ASFuelControl.Common.Sales
 
     public class TankFillingOperation
     {
+        public const string MemoryFailureMessage = "System.OutOfMemoryException: Insufficient memory to complete the tank filling.";
+
+        public bool RequiresManualMemoryRetry
+        {
+            get
+            {
+                return this.State == TankFillingOperationState.NeedsOperatorAction && this.LastError != null && this.LastError.IndexOf("System.OutOfMemoryException", StringComparison.Ordinal) >= 0;
+            }
+        }
+
+        public static bool IsMemoryFailure(Exception exception)
+        {
+            while (exception != null)
+            {
+                if (exception is OutOfMemoryException)
+                    return true;
+                exception = exception.InnerException;
+            }
+            return false;
+        }
+
         public Guid OperationId { set; get; }
         public Guid TankId { set; get; }
         public TankFillingData.DataModeEnum Mode { set; get; }

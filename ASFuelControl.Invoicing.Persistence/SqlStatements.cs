@@ -162,12 +162,9 @@ IF @number<=0 OR EXISTS(SELECT 1 FROM dbo.Invoice WHERE InvoiceId=@id AND
 BEGIN RAISERROR('An issued invoice cannot be renumbered.',16,1); RETURN; END;
 SELECT @last=LastNumber FROM dbo.InvoiceType WITH(UPDLOCK,HOLDLOCK) WHERE InvoiceTypeId=@type;
 IF @last IS NULL BEGIN RAISERROR('Invoice counter not found.',16,1); RETURN; END;
-IF EXISTS(
-    SELECT 1 FROM (
-        SELECT TOP (10) Number FROM dbo.Invoice
-        WHERE InvoiceTypeId=@type AND ISNULL(Series,'')=@series AND Number>0 AND InvoiceId<>@id
-        ORDER BY TransactionDate DESC,Number DESC,InvoiceId DESC
-    ) recent WHERE recent.Number>@last
+IF @last<@number OR EXISTS(
+    SELECT 1 FROM dbo.Invoice
+    WHERE InvoiceTypeId=@type AND ISNULL(Series,'')=@series AND Number>@last
 )
 BEGIN RAISERROR('Invoice counter is behind issued history.',16,1); RETURN; END;
 SET @last=@last+1;
@@ -182,8 +179,7 @@ SELECT @last;";
 IF EXISTS(SELECT 1 FROM dbo.FiscalAttempt a
     JOIN dbo.FiscalAttemptRevision r ON r.AttemptId=a.AttemptId AND r.Revision=a.CurrentRevision
     WHERE a.DocumentKind=1 AND a.DocumentId=@id AND
-    ((a.Family='Submission' AND r.State<>'Rejected') OR
-     (a.Family='Signing' AND (@releaseSigned=0 OR r.State<>'Signed')) OR
+    ((a.Family='Signing' AND (@releaseSigned=0 OR r.State<>'Signed')) OR
      a.Family NOT IN ('Submission','Signing')))
 BEGIN RAISERROR('Only definitively rejected provider attempts permit issue-date reissuance.',16,1); RETURN; END;
 IF NOT EXISTS(SELECT 1 FROM dbo.FiscalAttempt a

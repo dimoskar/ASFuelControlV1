@@ -445,5 +445,58 @@ namespace ASFuelControl.Windows.Threads
                 db.SaveChanges();
             }
         }
+
+        internal static decimal? PreviewCancelledExciseDiscount(Data.Invoice invoice,
+            InvoiceInput rejected, MyDieselCouponCaseRecord coupon, bool allowAlreadyCleared)
+        {
+            decimal litres = coupon.IssuedLitres.GetValueOrDefault();
+            if (litres <= 0 || coupon.ExciseDiscountPerLitre <= 0)
+                return null;
+
+            var lines = invoice.InvoiceLines.OrderBy(line => line.InvoiceLineId).ToArray();
+            if (lines.Length == 0 || rejected.InvoiceLines.Count != lines.Length)
+                return null;
+
+            bool stillDiscounted = invoice.TotalAmount == rejected.TotalAmount;
+            bool alreadyCleared = allowAlreadyCleared && invoice.DiscountAmountRetail == 0 &&
+                invoice.DiscountAmountWhole == 0 && invoice.DiscountAmount == 0;
+            decimal grossDiscount = 0;
+            for (int index = 0; index < lines.Length; index++)
+            {
+                var line = lines[index];
+                var saved = rejected.InvoiceLines[index];
+                if (saved.Quantity != line.Volume || line.Volume <= 0 || saved.VATPercentage != line.VatPercentage ||
+                    !saved.NetAmount.HasValue || !saved.VatAmount.HasValue)
+                    return null;
+
+                decimal unitPrice = line.UnitPriceRetail != 0 ? line.UnitPriceRetail : line.UnitPrice;
+                decimal originalGross = Math.Round(line.Volume * unitPrice, 2);
+                if (originalGross <= 0)
+                    return null;
+
+                decimal applicableLitres = Math.Min(litres, line.Volume);
+                decimal expectedGross = applicableLitres == 0 ? 0 :
+                    MyDieselTaxRules.CalculateVatInclusiveExciseDiscount(applicableLitres, applicableLitres,
+                        coupon.ExciseDiscountPerLitre, line.VatPercentage);
+                expectedGross = Math.Min(originalGross, expectedGross);
+                decimal expectedNet = MyDieselTaxRules.CalculateNetDiscountFromGross(expectedGross, line.VatPercentage);
+                decimal savedGross = saved.NetAmount.Value - saved.DiscountAmount.GetValueOrDefault() + saved.VatAmount.Value;
+                if (saved.DiscountAmount.GetValueOrDefault() != expectedNet || savedGross + expectedGross != originalGross)
+                    return null;
+
+                stillDiscounted &= line.TotalPrice == savedGross && line.DiscountAmountRetail == expectedGross &&
+                    line.DiscountAmountWhole == expectedNet && (line.DiscountAmount == expectedGross || line.DiscountAmount == expectedNet);
+                alreadyCleared &= line.TotalPrice == originalGross && line.DiscountAmountRetail == 0 &&
+                    line.DiscountAmountWhole == 0 && line.DiscountAmount == 0 && line.DiscountPercentage == 0;
+                litres -= applicableLitres;
+                grossDiscount += expectedGross;
+            }
+
+            decimal restoredTotal = rejected.TotalAmount + grossDiscount;
+            stillDiscounted &= invoice.DiscountAmountRetail == grossDiscount &&
+                invoice.DiscountAmountWhole == rejected.DiscountAmount;
+            alreadyCleared &= invoice.TotalAmount == restoredTotal;
+            return grossDiscount > 0 && (stillDiscounted || alreadyCleared) ? (decimal?)restoredTotal : null;
+        }
     }
 }

@@ -175,6 +175,9 @@
   <data name="FuelPointStatusEnum_Offline" xml:space="preserve">
     <value>Εκτος Λειτουργίας</value>
   </data>
+  <data name="FuelPointStatusEnum_Close" xml:space="preserve">
+    <value>Κλειστή Αντλία</value>
+  </data>
   <data name="Customer" type="System.Resources.ResXFileRef, System.Windows.Forms">
     <value>..\Resources\Customer.png;System.Drawing.Bitmap, System.Drawing, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a</value>
   </data>
@@ -801,5 +804,14 @@
   </data>
   <data name="UpdateDatabase69" type="System.Resources.ResXFileRef, System.Windows.Forms">
     <value>..\DBScripts\UpdateDatabase69.sql;System.String, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089;utf-8</value>
+  </data>
+  <data name="UpdateDatabase70" type="System.Resources.ResXFileRef, System.Windows.Forms">
+    <value>..\DBScripts\UpdateDatabase70.sql;System.String, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089;utf-8</value>
+  </data>
+  <data name="UpdateDatabase71" type="System.Resources.ResXFileRef, System.Windows.Forms">
+    <value>..\DBScripts\UpdateDatabase71.sql;System.String, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089;utf-8</value>
+  </data>
+  <data name="UpdateDatabase72" type="System.Resources.ResXFileRef, System.Windows.Forms">
+    <value>..\DBScripts\UpdateDatabase72.sql;System.String, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089;utf-8</value>
   </data>
 </root>

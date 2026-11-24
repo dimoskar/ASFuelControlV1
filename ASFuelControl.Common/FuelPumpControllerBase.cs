@@ -9,7 +9,7 @@ namespace ASFuelControl.Common
     /// <summary>
     /// Base functionality for handling pump and tank protocols
     /// </summary>
-    public class FuelPumpControllerBase : IController
+    public class FuelPumpControllerBase : IController, IPendingDeliveryRecovery, IDeliveryAuthorization
     {
         #region public event definitions
 
@@ -25,6 +25,61 @@ namespace ASFuelControl.Common
         protected List<FuelPoint> fuelPoints = new List<FuelPoint>();
         protected ConcurrentDictionary<ASFuelControl.Common.FuelPoint, ValueHolder> internalQueue = new ConcurrentDictionary<ASFuelControl.Common.FuelPoint, ValueHolder>();
         private IFuelProtocol controller = null;
+        private Sales.IPendingDeliveryStore deliveryStore;
+
+        public void ConfigureDeliveryJournal(Sales.IPendingDeliveryStore store)
+        {
+            if (store == null)
+                throw new ArgumentNullException("store");
+            deliveryStore = store;
+            foreach (var pump in fuelPoints)
+                AttachDeliverySession(pump);
+        }
+
+        private void AttachDeliverySession(FuelPoint pump)
+        {
+            if (deliveryStore != null && pump.PendingDelivery == null)
+            {
+                pump.PendingDelivery = new Sales.PendingDeliverySession(pump, deliveryStore);
+                pump.ProtocolTracksOpening = Controller is IDeliveryEvidenceRecovery;
+            }
+        }
+
+        public DeliveryAuthorizationState GetDeliveryAuthorizationState(int channel, int address)
+        {
+            var pump = GetFulePoint(channel, address);
+            if (pump == null || pump.PendingDelivery == null)
+                return DeliveryAuthorizationState.Checking;
+            return pump.PendingDelivery.AuthorizationState;
+        }
+
+        public void SetSavedMeterCheck(int channel, int address, Func<bool> missingMeter)
+        {
+            var pump = GetFulePoint(channel, address);
+            pump.MissingSavedMeter = missingMeter;
+        }
+
+        public bool CanRetryClose(int channel, int address)
+        {
+            var pump = GetFulePoint(channel, address);
+            if (pump == null || pump.PendingDelivery == null)
+                return false;
+            var evidence = Controller as IDeliveryEvidenceRecovery;
+            if (evidence != null)
+                return evidence.CanRetryClose(channel, address);
+            return pump.PendingDelivery.CanRetry;
+        }
+
+        public void RetryClose(int channel, int address)
+        {
+            var pump = GetFulePoint(channel, address);
+            if (pump == null || pump.PendingDelivery == null)
+                return;
+            pump.PendingDelivery.Retry();
+            var evidence = Controller as IDeliveryEvidenceRecovery;
+            if (evidence != null)
+                evidence.RetryClose(channel, address);
+        }
         private List<Guid> salesCompleted = new List<Guid>();
         private bool euromatEnabled = false;
         private EuromatClient euromat = new EuromatClient();
@@ -178,6 +233,16 @@ namespace ASFuelControl.Common
             fuelPoint.LastValues = values;
             if (!this.internalQueue.ContainsKey(fuelPoint))
                 return;
+            if (fuelPoint.PendingDelivery != null)
+            {
+                if (values.Sale != null)
+                {
+                    fuelPoint.PendingDelivery.Capture(values);
+                    return;
+                }
+                if (!fuelPoint.ProtocolTracksOpening)
+                    fuelPoint.PendingDelivery.Observe(values);
+            }
             this.internalQueue[fuelPoint].AddValues(values);
             //if (this.internalQueue[fuelPoint].Count == 0)
             //    this.internalQueue[fuelPoint].Enqueue(values);
@@ -227,6 +292,7 @@ namespace ASFuelControl.Common
             fpi.AmountDecimalPlaces = amountDecimalPlaces;
             fpi.VolumeDecimalPlaces = volumeDecimalPlaces;
             this.internalQueue.TryAdd(fpi, new ValueHolder() { FuelPump = fpi });
+            AttachDeliverySession(fpi);
 
             this.Controller.AddFuelPoint(fpi);
             //fpi.PropertyChanged += new System.ComponentModel.PropertyChangedEventHandler(fpi_PropertyChanged);
@@ -246,13 +312,13 @@ namespace ASFuelControl.Common
                 {
                     fp.PresetVolume = 999999;
                     fp.PresetAmount = 999999;
-                    fp.QueryAuthorize = true;
+                    return fp.TryRequestAuthorization();
                 }
                 else
                 {
                     if(fp.PresetRaised)
                     {
-                        fp.QueryAuthorize = true;
+                        return fp.TryRequestAuthorization();
                     }
                 }
             }
@@ -304,10 +370,9 @@ namespace ASFuelControl.Common
                 return false;
             if (fp.ActiveNozzle == null)
                 return false;
-            fp.QueryAuthorize = true;
             fp.PresetVolume = volume;
             fp.PresetAmount = 999999;
-            return true;
+            return fp.TryRequestAuthorization();
         }
 
         public virtual bool AuthorizeDispenserAmountPreset(int channel, int address, decimal price)
@@ -317,10 +382,9 @@ namespace ASFuelControl.Common
                 return false;
             if (fp.ActiveNozzle == null)
                 return false;
-            fp.QueryAuthorize = true;
             fp.PresetVolume = 999999;
             fp.PresetAmount = price;
-            return true;
+            return fp.TryRequestAuthorization();
         }
 
         public virtual bool SetPresetAmount(int channel, int address, decimal amount)
@@ -380,6 +444,9 @@ namespace ASFuelControl.Common
                 FuelPoint fp = this.GetFulePoint(channel, address);
                 if (!fp.Halted)
                     return true;
+                if ((fp.MissingSavedMeter != null && fp.MissingSavedMeter()) ||
+                    (fp.PendingDelivery != null && fp.PendingDelivery.AuthorizationState != DeliveryAuthorizationState.Available))
+                    return false;
                 fp.QueryResume = true;
                 return true;
             }
@@ -459,6 +526,15 @@ namespace ASFuelControl.Common
             if (pair.Key == null)
                 return null;
             Common.FuelPoint fuelPoint = pair.Key;
+            if (fuelPoint.PendingDelivery != null)
+            {
+                var delivery = fuelPoint.PendingDelivery.Next();
+                if (delivery != null)
+                {
+                    NotifyDeliveryEuromat(fuelPoint, delivery);
+                    return delivery;
+                }
+            }
             var values = this.internalQueue[fuelPoint].GetValues();
             return values;
             //if (this.internalQueue[fuelPoint].Count > 0)
@@ -669,26 +745,32 @@ namespace ASFuelControl.Common
                 return;
 
             Common.Nozzle nz = fp.Nozzles.Where(n => n.Index == e.NozzleId).FirstOrDefault();
-            if (this.TotalsRecieved != null)
+            if (nz == null)
+                return;
+            var session = fp.ProtocolTracksOpening ? null : fp.PendingDelivery;
+            decimal totals;
+            if (!nz.TryConfirmMeter(e.TotalVolume, out totals))
             {
-                this.TotalsRecieved(this, new Common.TotalsEventArgs(fp, (int)e.NozzleId, (decimal)nz.TotalVolume, (decimal)0));
+                nz.QueryTotals = true;
+                return;
             }
             nz.QueryTotals = false;
-            int totalIndex = nz.GetTotalsIndex();
-            if(totalIndex < 3)
+            if (this.TotalsRecieved != null)
             {
-                nz.Totals.Add(nz.TotalVolume);
-                nz.SetExtendedProperty("TotalIndex", totalIndex + 1);
-                if (!nz.HasValidTotals())
+                var confirmedReading = new Common.TotalsEventArgs(fp, e.NozzleId, totals, 0);
+                this.TotalsRecieved(this, confirmedReading);
+            }
+            if (session != null && (fp.DispensedVolume == 0 || !fp.NeedsInvoice))
+            {
+                bool resolved = session.ReconcileMeter(nz, totals);
+                if (resolved)
                 {
-                    nz.QueryTotals = true;
+                    fp.NeedsInvoice = false;
+                    fp.SetExtendedProperty("Work", false);
+                    CreateValuesForTotals(nz);
                     return;
                 }
             }
-            decimal totals = nz.GetTotalsFromList();
-            nz.Totals.Clear();
-            nz.SetExtendedProperty("TotalIndex", 0);
-            nz.TotalVolume = totals;
             //if (nz.LastTotalVolume >= nz.TotalVolume || nz.LastTotalVolume < 0)
             //{
             //    if (e.CurrentFuelPoint.DispensedVolume > 0 && totalIndex < 5)
@@ -759,7 +841,7 @@ namespace ASFuelControl.Common
             }
             fp.NeedsInvoice = false;
             Common.FuelPointValues values = new Common.FuelPointValues();
-            if (fp.EuromatNumber > 0)
+            if (fp.EuromatNumber > 0 && fp.PendingDelivery == null)
             {
                 //fp.EuromatTransactionParameters = "";
                 this.euromat.TransactionCompleted(fp, fp.EuromatNumber, nz.Index, nz.UnitPrice, e.CurrentFuelPoint.DispensedAmount, e.CurrentFuelPoint.DispensedVolume);
@@ -768,18 +850,13 @@ namespace ASFuelControl.Common
             Common.Sales.SaleData sale = new Sales.SaleData();//nz.saleHandler.AddTotalizer(e.TotalVolume, nz.UnitPrice, e.CurrentFuelPoint.DispensedVolume, e.CurrentFuelPoint.DispensedAmount);
             sale.DisplayPrice = work ? e.CurrentFuelPoint.DispensedAmount : 0;
             sale.DisplayVolume = work ? e.CurrentFuelPoint.DispensedVolume : 0;
-            sale.TotalizerStart = nz.LastTotalVolume;
+            sale.TotalizerStart = nz.LastMeterReading ?? -1;
             sale.TotalizerEnd = nz.TotalVolume;
             sale.TotalPrice = work ? e.CurrentFuelPoint.DispensedAmount : 0;
             sale.TotalVolume = work ? e.CurrentFuelPoint.DispensedVolume : 0;
             sale.UnitPrice = nz.UnitPrice;
 
-            decimal totalVolume = (decimal)((double)(sale.TotalizerEnd - sale.TotalizerStart) / Math.Pow(10, e.CurrentFuelPoint.TotalDecimalPlaces));
-
-            if (totalVolume > sale.TotalVolume + (decimal)1 || totalVolume < sale.TotalVolume - (decimal)1)
-            {
-                sale.InvalidSale = true;
-            }
+            sale.CheckSampledMeterVolume(fp.TotalDecimalPlaces);
 
             fp.Status = fp.DispenserStatus;
             values.Sale = sale;
@@ -807,9 +884,9 @@ namespace ASFuelControl.Common
 
             Common.Nozzle nz = fp.Nozzles.Where(n => n.Index == e.NozzleId).FirstOrDefault();
             
-            bool work = (bool)nz.ParentFuelPoint.GetExtendedProperty("Work", false);
             nz.ParentFuelPoint.SetExtendedProperty("Work", false);
-            nz.TotalVolume = e.TotalVolume;
+            if (e.TotalVolume >= 0)
+                nz.TotalVolume = e.TotalVolume;
             if (nz.SuspendSale)
             {
                 nz.SuspendSale = false;
@@ -819,7 +896,8 @@ namespace ASFuelControl.Common
                 }
                 //return;
             }
-            if (!fp.NeedsInvoice)
+            bool requiresOpening = !fp.NeedsInvoice;
+            if (requiresOpening && (fp.PendingDelivery == null || fp.ProtocolTracksOpening))
             {
                 if (System.IO.File.Exists("TransactionCompleted.log"))
                 {
@@ -830,16 +908,16 @@ namespace ASFuelControl.Common
             }
             fp.NeedsInvoice = false;
             Common.FuelPointValues values = new Common.FuelPointValues();
-            if (fp.EuromatNumber > 0)
+            if (fp.EuromatNumber > 0 && fp.PendingDelivery == null)
             {
-                //fp.EuromatTransactionParameters = "";
-                this.euromat.TransactionCompleted(fp, fp.EuromatNumber, nz.Index, nz.UnitPrice, e.CurrentFuelPoint.DispensedAmount, e.CurrentFuelPoint.DispensedVolume);
+                this.euromat.TransactionCompleted(fp, fp.EuromatNumber, nz.Index, nz.UnitPrice, fp.DispensedAmount, fp.DispensedVolume);
                 values.EuromatParameters = fp.EuromatTransactionParameters;
             }
-            Common.Sales.SaleData sale = new Sales.SaleData();//nz.saleHandler.AddTotalizer(e.TotalVolume, nz.UnitPrice, e.CurrentFuelPoint.DispensedVolume, e.CurrentFuelPoint.DispensedAmount);
+            var sale = new Sales.SaleData();
+            sale.RequiresDeliveryOpening = requiresOpening;
             sale.DisplayPrice = e.Amount;
             sale.DisplayVolume = e.Volume;
-            sale.TotalizerStart = nz.LastTotalVolume;
+            sale.TotalizerStart = nz.LastMeterReading ?? -1;
             sale.TotalizerEnd = e.TotalVolume;
             sale.TotalPrice = e.Amount;
             sale.TotalVolume = e.Volume;
@@ -857,6 +935,18 @@ namespace ASFuelControl.Common
                 System.IO.File.AppendAllText("TransactionCompleted.log", "Values Enquee\r\n");
             }
             this.EnqueValues(fp, values);
+        }
+
+        private void NotifyDeliveryEuromat(FuelPoint pump, FuelPointValues values)
+        {
+            if (pump.EuromatNumber <= 0)
+                return;
+            var sale = values.Sale;
+            if (sale.EuromatCompletionSent)
+                return;
+            this.euromat.TransactionCompleted(pump, pump.EuromatNumber, values.ActiveNozzle, sale.UnitPrice, sale.TotalPrice, sale.TotalVolume);
+            sale.EuromatCompletionSent = true;
+            values.EuromatParameters = pump.EuromatTransactionParameters;
         }
 
         protected virtual void OnStatusChanged(FuelPointValuesArgs e)
@@ -1049,48 +1139,67 @@ namespace ASFuelControl.Common
 
     public class ValueHolder
     {
-        private List<FuelPointValues> values = new List<FuelPointValues>();
+        private readonly List<FuelPointValues> values = new List<FuelPointValues>();
 
         public FuelPoint FuelPump { set; get; }
         public FuelPointValues[] Values
         {
-            get { return this.values.ToArray(); }
+            get
+            {
+                lock (values)
+                {
+                    return values.ToArray();
+                }
+            }
         }
 
         public void AddValues(FuelPointValues vals)
         {
-            foreach(FuelPointValues fv in this.values)
+            lock (values)
             {
-                if (fv.Equals(vals))
+                // Coalesce consecutive display updates only. Idle and nozzle-lift
+                // transitions between two sales must reach the workflow in order.
+                var previous = values.LastOrDefault();
+                if (vals.Sale != null && values.Any(v => v.Sale != null && v.Sale.SalesId == vals.Sale.SalesId && v.Equals(vals)))
                     return;
-            }
-            if (vals.Status == Enumerators.FuelPointStatusEnum.Work)
-            {
-                var q1 = this.values.Where(v => v.Status == Enumerators.FuelPointStatusEnum.Work);
-                if (q1.Count() > 0)
+                if (previous != null && previous.Status == vals.Status && previous.ActiveNozzle == vals.ActiveNozzle &&
+                    previous.Sale == null && vals.Sale == null && SameTotals(previous.TotalVolumes, vals.TotalVolumes) &&
+                    SameTotals(previous.TotalPrices, vals.TotalPrices) && previous.EuromatParameters == vals.EuromatParameters &&
+                    previous.HasTotalMisfunction == vals.HasTotalMisfunction)
                 {
-                    this.ClearValues(Enumerators.FuelPointStatusEnum.Work);
+                    if (vals.Status == Enumerators.FuelPointStatusEnum.Work || previous.Equals(vals))
+                    {
+                        values[values.Count - 1] = vals;
+                        return;
+                    }
                 }
+                values.Add(vals);
             }
-            this.values.Add(vals);
+        }
+
+        private static bool SameTotals(decimal[] previous, decimal[] current)
+        {
+            return previous == current || (previous != null && current != null && previous.SequenceEqual(current));
         }
 
         public FuelPointValues GetValues()
         {
-            if (this.values.Count == 0)
-                return null;
-            FuelPointValues vals = this.values[0];
-            this.values.RemoveAt(0);
-            if (values.Count % 10 == 0 && values.Count > 1)
-                Console.WriteLine("Values COUNT : {0}", values.Count);
-            return vals;
+            lock (values)
+            {
+                if (values.Count == 0)
+                    return null;
+                FuelPointValues next = values[0];
+                values.RemoveAt(0);
+                return next;
+            }
         }
 
         public void ClearValues(Enumerators.FuelPointStatusEnum status)
         {
-            var q = this.values.ToArray();
-            foreach (FuelPointValues vals in q)
-                this.values.Remove(vals);
+            lock (values)
+            {
+                values.RemoveAll(value => value.Status == status);
+            }
         }
     }
 }

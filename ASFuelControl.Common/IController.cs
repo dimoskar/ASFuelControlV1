@@ -61,6 +61,34 @@ namespace ASFuelControl.Common
         ASFuelControl.Common.Enumerators.ControllerTypeEnum ControllerType { set; get; }
     }
 
+    // Optional for protocols which must collect special evidence before handing off a sale.
+    public interface IDeliveryEvidenceRecovery
+    {
+        bool CanRetryClose(int channel, int address);
+        void RetryClose(int channel, int address);
+    }
+
+    public interface IPendingDeliveryRecovery
+    {
+        void ConfigureDeliveryJournal(Sales.IPendingDeliveryStore store);
+        bool CanRetryClose(int channel, int address);
+        void RetryClose(int channel, int address);
+    }
+
+    public enum DeliveryAuthorizationState
+    {
+        Available,
+        Checking,
+        MeterUnavailable,
+        WaitingForSaleSave
+    }
+
+    public interface IDeliveryAuthorization
+    {
+        DeliveryAuthorizationState GetDeliveryAuthorizationState(int channel, int address);
+        void SetSavedMeterCheck(int channel, int address, Func<bool> missingMeter);
+    }
+
     public class TotalsEventArgs : EventArgs
     {
         public FuelPoint CurrentFuelPoint { private set; get; }

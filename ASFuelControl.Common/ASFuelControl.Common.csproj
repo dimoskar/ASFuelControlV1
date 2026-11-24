@@ -79,6 +79,7 @@
     <Compile Include="FuelPointValues.cs" />
     <Compile Include="Helpers.cs" />
     <Compile Include="IController.cs" />
+    <Compile Include="JournaledDispenserController.cs" />
     <Compile Include="IFuelProtocol.cs" />
     <Compile Include="IOutdoorPaymentTerminal.cs" />
     <Compile Include="IPumpDebug.cs" />
@@ -97,6 +98,8 @@
       <DependentUpon>Settings.settings</DependentUpon>
     </Compile>
     <Compile Include="Sales\SaleData.cs" />
+    <Compile Include="Sales\PendingDelivery.cs" />
+    <Compile Include="Sales\PendingDeliverySession.cs" />
     <Compile Include="Sales\TankFillingData.cs" />
     <Compile Include="Sales\TankFillingOperation.cs" />
     <Compile Include="Sales\TankSaleData.cs" />

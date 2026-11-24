@@ -8,6 +8,8 @@ using System.Linq;
 using System.Threading;
 using ASFuelControl.Common;
 using ASFuelControl.Common.Enumerators;
+using ASFuelControl.NuovoPignone;
+
 namespace ASFuelControl.NuovoPignoneMultiV2
 {
     public class NuovoPignoneMultiV2Protocol : IFuelProtocol, IPumpDebug
@@ -214,31 +216,6 @@ namespace ASFuelControl.NuovoPignoneMultiV2
             return nozzle;
         }
 
-        private Nozzle evalMultiTotals(Nozzle nozzle, byte[] response)
-        {
-            if (response.Length != 0)
-            {
-                string[] array = BitConverter.ToString(response).Split('-');
-                nozzle.TotalVolume = decimal.Parse(array[12 * (nozzle.Index - 1) + 2] + array[12 * (nozzle.Index - 1) + 4] + array[12 * (nozzle.Index - 1) + 6] + array[12 * (nozzle.Index - 1) + 8] + array[12 * (nozzle.Index - 1) + 10] + array[12 * (nozzle.Index - 1) + 12]);
-                return nozzle;
-            }
-            return nozzle;
-        }
-
-        private Nozzle evalTotals(Nozzle nozzle, byte[] response)
-        {
-            string[] array = BitConverter.ToString(response).Split('-');
-            for (int i = 1; i < 7; i++)
-            {
-                if (StringToByteArray(array[2 * i])[0] + StringToByteArray(array[2 * i + 1])[0] != 255)
-                {
-                    throw new Exception("evalTotals() Failed");
-                }
-            }
-            nozzle.TotalVolume = decimal.Parse(array[2] + array[4] + array[6] + array[8] + array[10] + array[12]);
-            return nozzle;
-        }
-
         private FuelPoint evaluateStatus(FuelPoint fp, byte[] response)
         {
             FuelPoint result;
@@ -367,29 +344,16 @@ namespace ASFuelControl.NuovoPignoneMultiV2
 
         public Nozzle GetTotals(Nozzle nozzle)
         {
-            if (nozzle.ParentFuelPoint.Nozzles.Count() > 1)
-            {
-                byte[] volumeTotalsMulti = GetVolumeTotalsMulti(nozzle.ParentFuelPoint.Address);
-                serialPort.Write(volumeTotalsMulti, 0, volumeTotalsMulti.Length);
-                Thread.Sleep(400);
-                byte[] array = new byte[serialPort.BytesToRead];
-                serialPort.Read(array, 0, serialPort.BytesToRead);
-                if (array.Length != 0)
-                {
-                    nozzle = evalMultiTotals(nozzle, array);
-                }
-                return nozzle;
-            }
-            byte[] array2 = requestTotals(nozzle.ParentFuelPoint.Address);
-            serialPort.Write(array2, 0, array2.Length);
+            var pump = nozzle.ParentFuelPoint;
+            byte[] request = pump.NozzleCount > 1 ? GetVolumeTotalsMulti(pump.Address) : requestTotals(pump.Address);
+            serialPort.Write(request, 0, request.Length);
             Thread.Sleep(400);
-            byte[] array3 = new byte[serialPort.BytesToRead];
-            serialPort.Read(array3, 0, serialPort.BytesToRead);
-            if (array3.Length != 0)
-            {
-                nozzle = evalTotals(nozzle, array3);
-            }
-            return nozzle;
+            byte[] response = new byte[serialPort.BytesToRead];
+            if (response.Length == 0)
+                return null;
+            int received = serialPort.Read(response, 0, response.Length);
+            bool valid = received == response.Length && VolumeTotalizerReply.TryApply(nozzle, request, response, false);
+            return valid ? nozzle : null;
         }
 
         public Nozzle GetUnitPrice(Nozzle nozzle)
@@ -644,12 +608,17 @@ namespace ASFuelControl.NuovoPignoneMultiV2
                             }
                             if (fuelPoint2.Nozzles.Where((Nozzle n) => n.QueryTotals).Count() > 0)
                             {
+                                bool meterReadFailed = false;
                                 Nozzle[] nozzles2 = fuelPoint2.Nozzles;
                                 foreach (Nozzle nozzle2 in nozzles2)
                                 {
                                     if (nozzle2.QueryTotals)
                                     {
-                                        GetTotals(nozzle2);
+                                        if (GetTotals(nozzle2) == null)
+                                        {
+                                            meterReadFailed = true;
+                                            continue;
+                                        }
                                         Thread.Sleep(200);
                                         if ((bool)fuelPoint2.GetExtendedProperty("iNeedDisplay", true))
                                         {
@@ -663,9 +632,10 @@ namespace ASFuelControl.NuovoPignoneMultiV2
                                         }
                                     }
                                 }
-                                continue;
+                                if (!meterReadFailed)
+                                    continue;
                             }
-                            if (fuelPoint2.QueryAuthorize)
+                            else if (fuelPoint2.QueryAuthorize)
                             {
                                 if (AuthorizeFuelPoint(fuelPoint2))
                                 {

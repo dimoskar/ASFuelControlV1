@@ -181,18 +181,32 @@ namespace ASFuelControl.Windows.UI.Controls
                     var oldIdentity = saved == null ? string.Empty :
                         "\r\n\r\nΑρχικό παραστατικό: " + (saved.Series ?? string.Empty) + saved.Number +
                         " / " + saved.PrintedDateTime.ToString("dd/MM/yyyy");
-                    var reissueQuestion = "Η διαβίβαση απορρίφθηκε επειδή η ημερομηνία έκδοσης ή διακίνησης δεν είναι πλέον έγκυρη." +
-                        oldIdentity +
-                        "\r\n\r\nΝα εκδοθεί ξανά με τη σημερινή ημερομηνία και νέο επόμενο αριθμό;" +
-                        "\r\n\r\nΟ αρχικός αριθμός δεν θα επαναχρησιμοποιηθεί και η απόρριψη θα παραμείνει στο ιστορικό.";
+                    var couponNotice = status.IssueDateReissueTotal.HasValue
+                        ? "\r\n\r\nΤο κουπόνι myDiesel έχει ακυρωθεί. Η έκπτωση του κουπονιού θα αφαιρεθεί. " +
+                            "Το σύνολο θα αλλάξει από " + saved.TotalAmount.ToString("F2") + " € σε " +
+                            status.IssueDateReissueTotal.Value.ToString("F2") + " €."
+                        : string.Empty;
+                    var destinationName = SharedInvoiceConfiguration.TransmissionLabel(status.IssueDateReissueProvider);
+                    var destination = "\r\n\r\n" + destinationName + " · " + status.IssueDateReissueProvider.Account;
+                    var reissueQuestion = status.IssueDateReissuePrepared
+                        ? "Η νέα αρίθμηση έχει ήδη αποθηκευτεί. Να διαβιβαστεί το παραστατικό με τον αποθηκευμένο αριθμό και τη σημερινή ημερομηνία;" + destination
+                        : "Η διαβίβαση απορρίφθηκε επειδή η ημερομηνία έκδοσης ή διακίνησης δεν είναι πλέον έγκυρη." +
+                            oldIdentity + couponNotice + destination +
+                            "\r\n\r\nΝα εκδοθεί ξανά με τη σημερινή ημερομηνία και νέο επόμενο αριθμό;" +
+                            "\r\n\r\nΟ αρχικός αριθμός δεν θα επαναχρησιμοποιηθεί και η απόρριψη θα παραμείνει στο ιστορικό.";
                     if (RadMessageBox.Show(reissueQuestion,"Νέα αρίθμηση και έκδοση",
                         MessageBoxButtons.YesNo,RadMessageIcon.Exclamation) != DialogResult.Yes) return;
                     ASFuelControl.Invoicing.InvoiceWorkflowResult reissued = null;
-                    await Run(() => { reissued = SharedInvoiceRuntime.ReissueAfterIssueDateMismatch(id);
-                        RecordResult(id,reissued); });
+                    await Run(Reissue);
                     if (!IsDisposed && invoiceId == id && reissued != null)
                         ShowResult(reissued,"Νέα έκδοση");
                     return;
+
+                    void Reissue()
+                    {
+                        reissued = SharedInvoiceRuntime.ReissueAfterIssueDateMismatch(id, status);
+                        RecordResult(id, reissued);
+                    }
                 }
                 // Date-mismatch recovery has precedence over every ordinary
                 // provider resend path because the rejected fiscal identity must

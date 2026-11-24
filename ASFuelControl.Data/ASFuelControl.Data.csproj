@@ -66,6 +66,7 @@
     </Compile>
     <Compile Include="EntityBase.cs" />
     <Compile Include="Implementation\DatabaseModel.cs" />
+    <Compile Include="Implementation\TankFillingRecovery.cs" />
     <Compile Include="Implementation\Datasources.cs" />
     <Compile Include="Implementation\EntityFactory.cs" />
     <Compile Include="Implementation\ErrorInfo.cs" />
@@ -74,6 +75,7 @@
     <Compile Include="Implementation\OutboundWorkCoordinator.cs" />
     <Compile Include="Implementation\ShiftSalesTotalsCalculator.cs" />
     <Compile Include="Implementation\TankFillingOperationStore.cs" />
+    <Compile Include="Implementation\PendingDeliveryStore.cs" />
     <Compile Include="Implementation\ValidationErrorEvent.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Properties\Resources.Designer.cs">

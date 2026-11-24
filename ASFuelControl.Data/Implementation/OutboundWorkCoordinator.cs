@@ -69,6 +69,21 @@ namespace ASFuelControl.Data.Implementation
 
     public static class OutboundWorkCoordinator
     {
+        private static long readyInvoiceVersion;
+
+        public static long ReadyInvoiceVersion
+        {
+            get { return Interlocked.Read(ref readyInvoiceVersion); }
+        }
+
+        public static void NotifyInvoiceReady()
+        {
+            Interlocked.Increment(ref readyInvoiceVersion);
+            OutboundWorkState state = GetState(OutboundWorkType.InvoicePrinting);
+            DateTime now = DateTime.UtcNow;
+            state.Notify(now);
+        }
+
         private static readonly IDictionary<OutboundWorkType, OutboundWorkState> States =
             CreateStates();
 
@@ -99,6 +114,7 @@ namespace ASFuelControl.Data.Implementation
             HashSet<OutboundWorkType> affectedWorkTypes =
                 new HashSet<OutboundWorkType>();
             AddAffectedWorkTypes(insertedEntities, affectedWorkTypes);
+            bool invoiceInserted = affectedWorkTypes.Contains(OutboundWorkType.InvoicePrinting);
             AddAffectedWorkTypes(updatedEntities, affectedWorkTypes);
 
             DateTime changedUtc = DateTime.UtcNow;
@@ -108,6 +124,11 @@ namespace ASFuelControl.Data.Implementation
                     suppressedWorkTypes != null && suppressedWorkTypes.Contains(workType);
                 if (workTypeSuppressed)
                 {
+                    continue;
+                }
+                if (invoiceInserted && workType == OutboundWorkType.InvoicePrinting)
+                {
+                    NotifyInvoiceReady();
                     continue;
                 }
                 OutboundWorkState state = GetState(workType);

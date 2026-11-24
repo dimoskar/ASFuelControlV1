@@ -1304,6 +1304,10 @@
       <Name>ASFuelControl.ETokenHost</Name>
       <Private>True</Private>
     </ProjectReference>
+    <ProjectReference Include="..\ASFuelControl.DartMithra\ASFuelControl.DartMithra.csproj">
+      <Project>{B6E42EC9-2D73-4A7B-87D6-9C613D83F5A1}</Project>
+      <Name>ASFuelControl.DartMithra</Name>
+    </ProjectReference>
     <ProjectReference Include="..\ASFuelControl.DartFalcon\ASFuelControl.DartFalcon.csproj">
       <Project>{6be6be54-addd-4227-8aa9-d49b9d950eeb}</Project>
       <Name>ASFuelControl.DartFalcon</Name>
@@ -1716,6 +1720,9 @@
     <Content Include="DBScripts\UpdateDatabase67.sql" />
     <Content Include="DBScripts\UpdateDatabase68.sql" />
     <Content Include="DBScripts\UpdateDatabase69.sql" />
+    <Content Include="DBScripts\UpdateDatabase70.sql" />
+    <Content Include="DBScripts\UpdateDatabase71.sql" />
+    <Content Include="DBScripts\UpdateDatabase72.sql" />
     <Content Include="DBScripts\UpdateDatabase6.sql" />
     <Content Include="DBScripts\UpdateDatabase7.sql" />
     <Content Include="DBScripts\UpdateDatabase8.sql" />

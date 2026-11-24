@@ -291,12 +291,12 @@ namespace ASFuelControl.Windows.Threads
         /// <returns></returns>
         public Common.Sales.TankFillingData GetNextFilling()
         {
-            if (this.fillingsToProcess.Count == 0)
-                return null;
-            Common.Sales.TankFillingData filling = null;
-            if (this.fillingsToProcess.TryDequeue(out filling))
+            lock (this.fillingsToProcess)
+            {
+                Common.Sales.TankFillingData filling;
+                this.fillingsToProcess.TryDequeue(out filling);
                 return filling;
-            return null;
+            }
         }
 
         public bool TryPeekNextFilling(out Common.Sales.TankFillingData filling)
@@ -310,17 +310,37 @@ namespace ASFuelControl.Windows.Threads
             get { return this.fillingsToProcess.Count > 0; }
         }
 
+        public int PendingFillingCount
+        {
+            get
+            {
+                return this.fillingsToProcess.Count;
+            }
+        }
+
+        public bool DeferPendingFilling(Common.Sales.TankFillingData expected)
+        {
+            lock (this.fillingsToProcess)
+            {
+                Common.Sales.TankFillingData head;
+                if (!this.fillingsToProcess.TryPeek(out head) || !object.ReferenceEquals(head, expected) || !this.fillingsToProcess.TryDequeue(out head))
+                    return false;
+                this.fillingsToProcess.Enqueue(head);
+                return true;
+            }
+        }
+
         public bool AcknowledgeNextFilling(Common.Sales.TankFillingData expectedFilling)
         {
-            Common.Sales.TankFillingData filling = null;
-            if (!this.fillingsToProcess.TryPeek(out filling))
-                return false;
-            if (!object.ReferenceEquals(filling, expectedFilling))
-                return false;
-            if (!this.fillingsToProcess.TryDequeue(out filling))
-                return false;
-            this.DeletePersistedFilling(filling);
-            return true;
+            lock (this.fillingsToProcess)
+            {
+                Common.Sales.TankFillingData filling;
+                if (!this.fillingsToProcess.TryPeek(out filling) || !object.ReferenceEquals(filling, expectedFilling))
+                    return false;
+                this.fillingsToProcess.TryDequeue(out filling);
+                this.DeletePersistedFilling(filling);
+                return true;
+            }
         }
 
         public void SignalTankFillingAvailable()
@@ -429,7 +449,8 @@ namespace ASFuelControl.Windows.Threads
         public void StartControllers()
         {
             haltThread = false;
-            this.LoadPersistedFillings();
+            lock (this.fillingsToProcess)
+                this.LoadPersistedFillings();
             //List<Common.IController> controllers = this.fpWorkFlows.Select(f => f.Controller).Union(this.tankWorkFlows.Select(t => t.Controller)).Distinct().ToList();
             //foreach (Common.IController controller in controllers)
             //{
@@ -654,6 +675,9 @@ namespace ASFuelControl.Windows.Threads
                 {
                     workFlow.IsInitialized = true;
                     workFlow.Process.IsInitialized = true;
+                    // A stored ready-to-complete request can arrive before polling starts.
+                    if (workFlow.Tank.ManualCompletionRequested)
+                        workFlow.ValidateTransitions();
                     if (workFlow.Controller != null)
                         workFlow.Controller.AddAtg(workFlow.Tank.ChannelId, workFlow.Tank.AddressId);
 
@@ -693,6 +717,9 @@ namespace ASFuelControl.Windows.Threads
                     {
                         workFlow.Controller.AddFuelPoint(workFlow.Dispenser.ChannelId, workFlow.Dispenser.AddressId, workFlow.Dispenser.Nozzles.Length, workFlow.Dispenser.DecimalPlaces,
                             workFlow.Dispenser.VolumeDecimalPlaces, workFlow.Dispenser.UnitPriceDecimalPlaces, workFlow.Dispenser.TotalDecimalPlaces);
+                        var pumpController = workFlow.Controller as Common.IDeliveryAuthorization;
+                        if (pumpController != null)
+                            pumpController.SetSavedMeterCheck(workFlow.Dispenser.ChannelId, workFlow.Dispenser.AddressId, workFlow.Dispenser.HasMissingReviewMeter);
 
 
                         if (workFlow.Controller.EuromatEnabled && workFlow.Dispenser.EuromatNumber > 0)
@@ -927,6 +954,12 @@ namespace ASFuelControl.Windows.Threads
                                 //}
                                 //workFlow.CheckOpenSales();
                                 Common.FuelPointValues values = controller.GetDispenserValues(dispenser.ChannelId, dispenser.AddressId);
+                                if (values != null && values.Sale != null && values.Sale.DeliveryId.HasValue &&
+                                    (values.Sale.SaleProcessed || this.salesToProcess.ContainsKey(values.Sale.SalesId)))
+                                {
+                                    // The original sale, including its fleet and tank context, owns the retry.
+                                    values = null;
+                                }
                                 
                                 if (values != null && values.Sale != null )
                                 {
@@ -936,7 +969,8 @@ namespace ASFuelControl.Windows.Threads
                                     {
                                         System.IO.File.AppendAllText("ControllerThread.log", "Values found");
                                     }
-                                    if (values.Sale.TotalVolume <= 0)
+                                    bool deliveryForReview = values.Sale.DeliveryId.HasValue && values.Sale.InvalidSale;
+                                    if (values.Sale.TotalVolume <= 0 && !deliveryForReview)
                                     {
                                         if (values.Sale.DisplayVolume > 0)
                                         {
@@ -971,6 +1005,10 @@ namespace ASFuelControl.Windows.Threads
                                         
                                         //Logger.Instance.LogToFile()
                                     }
+                                    // A durable sale can be replayed after the pump has already started
+                                    // another sale. Its nozzle is one-based and its status is historical.
+                                    if (values.Sale.DeliveryId.HasValue)
+                                        values = null;
                                 }
                                 if (values == null || values.Sale == null || values.Sale.TotalVolume == 0)
                                 {
@@ -1119,13 +1157,17 @@ namespace ASFuelControl.Windows.Threads
                 return;
             }
 
-            if (filling.OperationId != Guid.Empty && this.fillingsToProcess.Any(item => item.OperationId == filling.OperationId))
+            if (filling.OperationId == Guid.Empty)
+                filling.OperationId = filling.InvoiceLineId == Guid.Empty ? Guid.NewGuid() : filling.InvoiceLineId;
+            if (filling.DeliveryStarted.Year < 2000)
+                filling.DeliveryStarted = DateTime.Now;
+            lock (this.fillingsToProcess)
             {
-                return;
+                if (this.fillingsToProcess.Any(item => item.OperationId == filling.OperationId))
+                    return;
+                this.PersistFilling(filling);
+                this.fillingsToProcess.Enqueue(filling);
             }
-
-            this.PersistFilling(filling);
-            this.fillingsToProcess.Enqueue(filling);
         }
 
         private void PersistFilling(Common.Sales.TankFillingData filling)
@@ -1139,7 +1181,7 @@ namespace ASFuelControl.Windows.Threads
                 if (!Directory.Exists(folder))
                     Directory.CreateDirectory(folder);
 
-                Guid fileId = filling.OperationId == Guid.Empty ? Guid.NewGuid() : filling.OperationId;
+                Guid fileId = filling.OperationId;
                 string fillingFileName = string.Format("TankFilling_{0}.json", fileId);
                 string fileName = Path.Combine(folder, fillingFileName);
                 if (!File.Exists(fileName))
@@ -1181,7 +1223,13 @@ namespace ASFuelControl.Windows.Threads
                             Logging.Logger.Instance.LogToFile("TankFilling Queue Load", "Empty filling data in " + fileName);
                             continue;
                         }
-                        bool duplicateOperation = filling.OperationId != Guid.Empty && this.fillingsToProcess.Any(item => item.OperationId == filling.OperationId);
+                        if (filling.OperationId == Guid.Empty)
+                        {
+                            string name = Path.GetFileNameWithoutExtension(fileName);
+                            string idText = name.Substring("TankFilling_".Length);
+                            filling.OperationId = filling.InvoiceLineId == Guid.Empty ? Guid.Parse(idText) : filling.InvoiceLineId;
+                        }
+                        bool duplicateOperation = this.fillingsToProcess.Any(item => item.OperationId == filling.OperationId);
                         if (duplicateOperation)
                         {
                             continue;

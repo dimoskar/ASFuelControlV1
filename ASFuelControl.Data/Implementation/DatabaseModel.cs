@@ -20,6 +20,7 @@ namespace ASFuelControl.Data
         public IAlertChecker AlertChecker { set; get; }
 
         public bool SuppressOutboundWorkNotifications { set; get; }
+        public bool PropagateSaveFailures { set; get; }
 
         public ISet<OutboundWorkType> SuppressedOutboundWorkTypes { set; get; }
 
@@ -567,7 +568,7 @@ namespace ASFuelControl.Data
                         System.IO.File.Delete(fileName);
                     }
                 }
-                catch (Exception ex1)
+                catch (Exception ex1) when (!this.PropagateSaveFailures)
                 {
                     System.Threading.Thread.Sleep(1000);
                     Logging.Logger.Instance.LogToFile("Database Save", ex1);
@@ -671,7 +672,7 @@ namespace ASFuelControl.Data
                 }
                 this.DatabaseChanged = false;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!this.PropagateSaveFailures)
             {
                 System.Diagnostics.Trace.WriteLine(ex.Message);
                 Logging.Logger.Instance.LogToFile("Database Save", ex);
@@ -1592,7 +1593,7 @@ namespace ASFuelControl.Data
 
                 DatabaseModel db = DatabaseModel.GetContext(this) as DatabaseModel;
                 SalesTransaction sale = new SalesTransaction();
-                sale.SalesTransactionId = Guid.NewGuid();
+                sale.SalesTransactionId = currentSale.DeliveryId ?? Guid.NewGuid();
 
 
                 sale.ApplicationUserId = DatabaseModel.CurrentUserId;
@@ -1896,7 +1897,7 @@ namespace ASFuelControl.Data
 
                 DatabaseModel db = DatabaseModel.GetContext(this) as DatabaseModel;
                 SalesTransaction sale = new SalesTransaction();
-                sale.SalesTransactionId = Guid.NewGuid();
+                sale.SalesTransactionId = currentSale.DeliveryId ?? Guid.NewGuid();
 
 
                 sale.ApplicationUserId = DatabaseModel.CurrentUserId;
@@ -2012,6 +2013,8 @@ namespace ASFuelControl.Data
                     sale.TotalPrice = decimal.Round(currentSale.TotalPrice, 2);
                 else
                     sale.TotalPrice = decimal.Round(sale.Volume * sale.UnitPrice, 2);
+                if (currentSale.DeliveryId.HasValue)
+                    sale.TotalPrice = currentSale.DisplayPrice;
                 sale.CRC = sale.CalculateCRC32();
                 return sale.SalesTransactionId;
             }
@@ -2023,6 +2026,12 @@ namespace ASFuelControl.Data
         }
 
         public Invoice CreateInvoice(SalesTransaction sale, bool isLiterCheck)
+        {
+            Guid invoiceId = Guid.NewGuid();
+            return CreateInvoice(sale, isLiterCheck, invoiceId);
+        }
+
+        public Invoice CreateInvoice(SalesTransaction sale, bool isLiterCheck, Guid invoiceId)
         {
             InvoicePrint ip = sale.Nozzle.Dispenser.InvoicePrints.FirstOrDefault();
             if (ip == null)
@@ -2041,7 +2050,7 @@ namespace ASFuelControl.Data
 
             Invoice invoice = new Invoice();
             invoice.ApplicationUserId = DatabaseModel.CurrentUserId;
-            invoice.InvoiceId = Guid.NewGuid();
+            invoice.InvoiceId = invoiceId;
             db.Add(invoice);
             invoice.TransactionDate = DateTime.Now;
             invoice.PaymentType = (int)Common.Enumerators.PaymentTypeEnum.Cash;
@@ -4312,6 +4321,26 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
                 return 0;
             TitrimetryLevel previousLevel = titrimetry.TitrimetryLevels.OrderBy(tml => tml.Height).Where(tml => tml.Height.Value <= height).LastOrDefault();
             TitrimetryLevel nextLevel = titrimetry.TitrimetryLevels.OrderBy(tml => tml.Height).Where(tml => tml.Height.Value > height).FirstOrDefault();
+            return InterpolateTankVolume(height, previousLevel, nextLevel);
+        }
+
+        private decimal GetFillingVolume(DatabaseModel db, decimal height)
+        {
+            if (height < this.MinFuelHeight + this.OffsetVolume)
+                height = 0;
+            Guid? calibrationId = db.Titrimetries.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TitrationDate).ThenByDescending(t => t.TitrimetryId).Select(t => (Guid?)t.TitrimetryId).FirstOrDefault();
+            if (!calibrationId.HasValue)
+                return 0;
+            var levels = db.TitrimetryLevels.Where(l => l.TitrimetryId == calibrationId && l.Height.HasValue);
+            TitrimetryLevel previousLevel = levels.Where(l => l.Height <= height).OrderByDescending(l => l.Height).FirstOrDefault();
+            TitrimetryLevel nextLevel = levels.Where(l => l.Height > height).OrderBy(l => l.Height).FirstOrDefault();
+            if (previousLevel == null && nextLevel == null)
+                return 0;
+            return InterpolateTankVolume(height, previousLevel, nextLevel);
+        }
+
+        private static decimal InterpolateTankVolume(decimal height, TitrimetryLevel previousLevel, TitrimetryLevel nextLevel)
+        {
             if (nextLevel != null)
             {
                 decimal prev = previousLevel == null || !previousLevel.Volume.HasValue ? 0 : previousLevel.Volume.Value;
@@ -4344,48 +4373,29 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
             try
             {
-                //"select * from dbo.TankSaleView where tankId = '" + this.TankId.ToString() + "' ORDER BY TransactionTimeStamp desc"
-
-                var lastSaleSQL = "SELECT TOP 1 SalesTransaction.SalesTransactionId " +
-                                "FROM NozzleFlow INNER JOIN " +
-                                "SalesTransaction ON NozzleFlow.NozzleId = SalesTransaction.NozzleId " +
-                                "WHERE NozzleFlow.TankId = '" + this.TankId.ToString() + "'" + 
-                                "ORDER BY TransactionTimeStamp desc";
-                var lsId = db.ExecuteScalar<Guid>(lastSaleSQL, new System.Data.Common.DbParameter[] { });
-                if (lsId == null)
-                    return null;
-                string sql = "SELECT NEWID() AS ViewId, dbo.TankSale.TankSaleId, dbo.TankSale.SalesTransactionId, dbo.TankSale.TankId, dbo.TankSale.StartVolume, dbo.TankSale.EndVolume, dbo.TankSale.StartVolumeNormalized, " +
-                             "dbo.TankSale.EndVolumeNormalized, dbo.TankSale.StartTemperature, dbo.TankSale.EndTemperature, dbo.TankSale.CRC, dbo.TankSale.StartLevel, dbo.TankSale.EndLevel, dbo.TankSale.FuelDensity, " +
-                             "dbo.SalesTransaction.NozzleId, dbo.SalesTransaction.TransactionTimeStamp, dbo.SalesTransaction.Volume, dbo.SalesTransaction.VolumeNormalized, dbo.SalesTransaction.UnitPrice, dbo.SalesTransaction.TotalPrice " +
-                             "FROM dbo.SalesTransaction INNER JOIN " +
-                             "  dbo.TankSale ON dbo.SalesTransaction.SalesTransactionId = dbo.TankSale.SalesTransactionId " +
-                             "WHERE SalesTransaction.SalesTransactionId = '" + lsId.ToString() + "'";
-                
-                var q = db.ExecuteQuery<Data.TankSaleView>(sql, new System.Data.Common.DbParameter[] { }).FirstOrDefault();
-                if (q == null)
-                    return null;
-                return q;
-                //int viewsCount = q.Count;
-                //if (viewsCount == 0)
-                //    return null;
-                //return q.LastOrDefault();
-
-                //int viewsCount = db.TankSaleViews.Where(t => t.TankId == this.TankId).Count();
-                //if (viewsCount == 0)
-                //    return null;
-                //TankSaleView lastSale = db.TankSaleViews.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeStamp).FirstOrDefault();
-                //return lastSale;
+                const string sql = @"SELECT TOP (1) NEWID() AS ViewId, ts.TankSaleId, ts.SalesTransactionId, ts.TankId,
+                    ts.StartVolume, ts.EndVolume, ts.StartVolumeNormalized, ts.EndVolumeNormalized,
+                    ts.StartTemperature, ts.EndTemperature, ts.CRC, ts.StartLevel, ts.EndLevel, ts.FuelDensity,
+                    st.NozzleId, st.TransactionTimeStamp, st.Volume, st.VolumeNormalized, st.UnitPrice, st.TotalPrice
+                    FROM dbo.TankSale ts JOIN dbo.SalesTransaction st ON st.SalesTransactionId = ts.SalesTransactionId
+                    WHERE ts.TankId = @tank AND st.SalesTransactionId = (
+                        SELECT TOP (1) s.SalesTransactionId FROM dbo.NozzleFlow nf
+                        JOIN dbo.SalesTransaction s ON s.NozzleId = nf.NozzleId
+                        WHERE nf.TankId = @tank ORDER BY s.TransactionTimeStamp DESC, s.SalesTransactionId DESC)
+                    ORDER BY ts.TankSaleId";
+                var parameters = new System.Data.Common.DbParameter[] { new System.Data.SqlClient.SqlParameter("@tank", this.TankId) };
+                return db.ExecuteQuery<TankSaleView>(sql, parameters).FirstOrDefault();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!Common.Sales.TankFillingOperation.IsMemoryFailure(ex))
             {
                 Logger.Instance.LogToFile(" TankSaleView GetLastSale()", ex);
-                db.Refresh(RefreshMode.OverwriteChangesFromStore, db.TankSaleViews.Where(t => t.TankId == this.TankId));
+                // The fallback uses a fresh context and only needs the latest sale.
                 try
                 {
                     TankSaleView lastSale = db.TankSaleViews.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeStamp).FirstOrDefault();
                     return lastSale;
                 }
-                catch (Exception exc)
+                catch (Exception exc) when (!Common.Sales.TankFillingOperation.IsMemoryFailure(exc))
                 {
                     Logger.Instance.LogToFile("TankSaleView GetLastSale()", exc);
                     return null;
@@ -4402,7 +4412,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
             DateTime lastFillingDate = DateTime.MinValue;
             DateTime lastSaleDate = DateTime.MinValue;
-            TankFilling lastFilling = this.TankFillings.OrderByDescending(t => t.TransactionTimeEnd).FirstOrDefault();
+            TankFilling lastFilling = db.TankFillings.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeEnd).ThenByDescending(t => t.TankFillingId).FirstOrDefault();
 
             //System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
             TankSaleView lastSale = this.GetLastSale();// db.TankSaleViews.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeStamp).FirstOrDefault();
@@ -4450,7 +4460,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
             DateTime lastFillingDate = DateTime.MinValue;
             DateTime lastSaleDate = DateTime.MinValue;
-            TankFilling lastFilling = this.TankFillings.OrderByDescending(t => t.TransactionTimeEnd).FirstOrDefault();
+            TankFilling lastFilling = db.TankFillings.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeEnd).ThenByDescending(t => t.TankFillingId).FirstOrDefault();
             TankSaleView lastSale = this.GetLastSale();// db.TankSaleViews.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeStamp).FirstOrDefault();
 
             if (lastSale != null)
@@ -4473,7 +4483,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
             DateTime lastFillingDate = DateTime.MinValue;
             DateTime lastSaleDate = DateTime.MinValue;
-            TankFilling lastFilling = this.TankFillings.Where(t => t.InvoiceLines.Count > 0 || t.LevelStart > t.LevelEnd).OrderByDescending(t => t.TransactionTimeEnd).FirstOrDefault();
+            TankFilling lastFilling = db.TankFillings.Where(t => t.TankId == this.TankId && (t.InvoiceLines.Any() || t.LevelStart > t.LevelEnd)).OrderByDescending(t => t.TransactionTimeEnd).ThenByDescending(t => t.TankFillingId).FirstOrDefault();
             TankSaleView lastSale = this.GetLastSale();// db.TankSaleViews.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeStamp).FirstOrDefault();
 
             if (lastSale != null)
@@ -4495,7 +4505,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
             DatabaseModel db = DatabaseModel.GetContext(this) as DatabaseModel;
             DateTime lastFillingDate = DateTime.MinValue;
             DateTime lastSaleDate = DateTime.MinValue;
-            TankFilling lastFilling = this.TankFillings.OrderByDescending(t => t.TransactionTimeEnd).FirstOrDefault();
+            TankFilling lastFilling = db.TankFillings.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeEnd).ThenByDescending(t => t.TankFillingId).FirstOrDefault();
             TankSaleView lastSale = this.GetLastSale();// db.TankSaleViews.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeStamp).FirstOrDefault();
 
             if (lastSale != null)
@@ -4517,7 +4527,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
             DatabaseModel db = DatabaseModel.GetContext(this) as DatabaseModel;
             DateTime lastFillingDate = DateTime.MinValue;
             DateTime lastSaleDate = DateTime.MinValue;
-            TankFilling lastFilling = this.TankFillings.OrderByDescending(t => t.TransactionTimeEnd).FirstOrDefault();
+            TankFilling lastFilling = db.TankFillings.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeEnd).ThenByDescending(t => t.TankFillingId).FirstOrDefault();
             TankSaleView lastSale = this.GetLastSale();// db.TankSaleViews.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeStamp).FirstOrDefault();
 
             if (lastSale != null)
@@ -4725,7 +4735,8 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
         public decimal GetLastPrice()
         {
-            TankPrice tankPrice = this.TankPrices.OrderByDescending(tp => tp.ChangeDate).FirstOrDefault();
+            DatabaseModel db = DatabaseModel.GetContext(this) as DatabaseModel;
+            TankPrice tankPrice = db.TankPrices.Where(tp => tp.TankId == this.TankId).OrderByDescending(tp => tp.ChangeDate).ThenByDescending(tp => tp.TankPriceId).FirstOrDefault();
             if (tankPrice == null)
                 return 0;
             decimal vatValue = Implementation.OptionHandler.Instance.GetDecimalOption("VATValue", (decimal)23);
@@ -4768,7 +4779,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
                 invoice.TraderId = invoice.Vehicle.TraderId;
                 invoice.Trader = invoice.Vehicle.Trader;
             }
-            decimal levelStart = this.LastValidLevel;
+            decimal levelStart = data.OperationId == Guid.Empty || data.StartValues == null ? this.LastValidLevel : data.StartValues.FuelHeight;
             decimal leveEnd = data.EndValues.FuelHeight;
 
             if (levelStart < this.MinFuelHeight + this.OffsetVolume)
@@ -4780,8 +4791,13 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
             //if (leveEnd < tank.MinFuelHeight - 10) //LEVELCORRECTION
             //    leveEnd = 0;
 
-            decimal volume = Math.Abs(this.GetTankVolume(levelStart) - this.GetTankVolume(leveEnd));
-            decimal volume15 = Math.Abs(this.GetTankVolumeNormalized(levelStart) - this.GetTankVolumeNormalized(leveEnd));
+            decimal startVolume = this.GetFillingVolume(db, levelStart);
+            decimal endVolume = this.GetFillingVolume(db, leveEnd);
+            decimal volume = Math.Abs(startVolume - endVolume);
+            decimal density = this.CurrentDensity;
+            decimal normalizedStart = this.FuelType.NormalizeVolume(startVolume, this.Temperatire, density);
+            decimal normalizedEnd = this.FuelType.NormalizeVolume(endVolume, this.Temperatire, density);
+            decimal volume15 = Math.Abs(normalizedStart - normalizedEnd);
 
             InvoiceLine invoiceLine = new InvoiceLine();
             invoiceLine.InvoiceId = invoice.InvoiceId;
@@ -4796,7 +4812,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
             invoiceLine.DiscountAmount = 0;
             invoiceLine.FuelDensity = tank.GetDensityAtTime(DateTime.Now);
             invoiceLine.TankId = tank.TankId;
-            invoiceLine.Temperature = tank.GetLastValidTemperatur();
+            invoiceLine.Temperature = data.OperationId == Guid.Empty || data.StartValues == null || data.StartValues.LastMeasureTime == DateTime.MinValue ? tank.GetLastValidTemperatur() : data.StartValues.CurrentTemperatur;
             invoiceLine.TotalPrice = 0;
             invoiceLine.UnitPrice = 0;
             invoiceLine.VatAmount = 0;
@@ -4804,8 +4820,6 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
             invoiceLine.Tank = tank;
             invoiceLine.FuelType = fuelType;
-            tank.InvoiceLines.Add(invoiceLine);
-            fuelType.InvoiceLines.Add(invoiceLine);
             return invoiceLine.InvoiceLineId;
         }
 
@@ -4825,18 +4839,18 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
             }
             tf.TankId = this.TankId;
             tf.TankTemperatureEnd = endParameters.CurrentTemperatur;
-            tf.TankTemperatureStart = this.GetLastValidTemperatur();
+            tf.TankTemperatureStart = startParameters.LastMeasureTime == DateTime.MinValue ? this.GetLastValidTemperatur() : startParameters.CurrentTemperatur;
             tf.TransactionTime = dtStart;
             tf.TransactionTimeEnd = DateTime.Now;
             UsagePeriod up = db.GetUsagePeriod();
             tf.UsagePeriodId = up.UsagePeriodId;
-            up.TankFillings.Add(tf);
+            tf.UsagePeriod = up;
             //tf.UsagePeriod = up;
             // this.GetTankVolume(endParameters.FuelHeight - startParameters.FuelHeight);
             // db.NormalizeVolume(tf.Volume, endParameters.CurrentTemperatur);
 
             tf.LevelStart = startParameters.FuelHeight;
-            tf.LevelEnd = endParameters.FuelHeight + this.OffsetVolume;
+            tf.LevelEnd = endParameters.FuelHeight;
 
             if (tf.LevelStart < this.MinFuelHeight + this.OffsetVolume)
                 tf.LevelStart = 0;
@@ -4851,7 +4865,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
             //if (tf.LevelEnd < this.MinFuelHeight - 10)//LEVELCORRECTION
             //    tf.LevelEnd = 0;
 
-            TankPrice lastTankPrice = this.TankPrices.OrderBy(tp => tp.ChangeDate).LastOrDefault();
+            TankPrice lastTankPrice = db.TankPrices.Where(tp => tp.TankId == this.TankId).OrderByDescending(tp => tp.ChangeDate).ThenByDescending(tp => tp.TankPriceId).FirstOrDefault();
             if (lastTankPrice == null)
             {
                 lastTankPrice = db.CreateEntity<TankPrice>();
@@ -4862,13 +4876,12 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
                 }
                 lastTankPrice.FuelDensity = FuelType.BaseDensity;
                 lastTankPrice.TankId = this.TankId;
-                this.TankPrices.Add(lastTankPrice);
             }
             TankPrice newTankPrice = db.CreateEntity<TankPrice>();
 
-            decimal volumeStart = this.GetTankVolume(tf.LevelStart);
+            decimal volumeStart = this.GetFillingVolume(db, tf.LevelStart);
             decimal volumeStartNormalized = this.FuelType.NormalizeVolume(volumeStart, tf.TankTemperatureStart, lastTankPrice.FuelDensity);
-            decimal volumeEnd = this.GetTankVolume(tf.LevelEnd);
+            decimal volumeEnd = this.GetFillingVolume(db, tf.LevelEnd);
             decimal volumeEndNormalized = this.FuelType.NormalizeVolume(volumeEnd, tf.TankTemperatureEnd, tf.FuelDensity);
             decimal volDiff = volumeEndNormalized - volumeStartNormalized;
 
@@ -4891,10 +4904,9 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
                 newTankPrice.FuelDensity = ((volumeStartNormalized * lastTankPrice.FuelDensity) + (volDiff * tf.FuelDensity)) / volumeEndNormalized;
             }
             newTankPrice.TankId = this.TankId;
-            this.TankPrices.Add(newTankPrice);
             tf.TankPriceId = newTankPrice.TankPriceId;
             tf.TankPrice = newTankPrice;
-            tf.CRC = this.CalculateCRC32();
+            tf.CRC = tf.CalculateCRC32();
             return tf;
         }
         public TankFilling CreateTankFilling(Guid invoiceLineId, Common.TankValues startParameters, Common.TankValues endParameters, DateTime dtStart, DateTime dtEnd)
@@ -5143,7 +5155,8 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
         public decimal GetDensityAtTime(DateTime dt)
         {
-            TankPrice tankPrice = this.TankPrices.Where(tp => tp.ChangeDate <= dt).OrderByDescending(tp => tp.ChangeDate).FirstOrDefault();
+            DatabaseModel db = DatabaseModel.GetContext(this) as DatabaseModel;
+            TankPrice tankPrice = db.TankPrices.Where(tp => tp.TankId == this.TankId && tp.ChangeDate <= dt).OrderByDescending(tp => tp.ChangeDate).ThenByDescending(tp => tp.TankPriceId).FirstOrDefault();
             if (tankPrice == null)
                 return FuelType.BaseDensity;
             return tankPrice.FuelDensity;

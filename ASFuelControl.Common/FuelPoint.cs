@@ -33,7 +33,29 @@ namespace ASFuelControl.Common
         public bool QueryStop { set; get; }
         public bool QueryStart { set; get; }
         public bool QueryTotals { set; get; }
-        public bool QueryAuthorize { set; get; }
+        public Sales.PendingDeliverySession PendingDelivery { get; internal set; }
+        internal bool ProtocolTracksOpening { get; set; }
+        internal Func<bool> MissingSavedMeter { get; set; }
+        private bool queryAuthorize;
+        public bool QueryAuthorize
+        {
+            get { return queryAuthorize; }
+            set
+            {
+                if (value)
+                    TryRequestAuthorization();
+                else
+                    queryAuthorize = false;
+            }
+        }
+
+        internal bool TryRequestAuthorization()
+        {
+            bool missing = MissingSavedMeter != null && MissingSavedMeter();
+            bool authorized = !missing && (PendingDelivery == null || PendingDelivery.PrepareAuthorization(ActiveNozzle));
+            queryAuthorize = authorized;
+            return authorized;
+        }
         
         public bool QuerySetPrice { set; get; }
         public bool QueryNozzle { set; get; }

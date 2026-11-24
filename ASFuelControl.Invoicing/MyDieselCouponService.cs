@@ -209,6 +209,35 @@ namespace ASFuelControl.Invoicing
                 string.IsNullOrWhiteSpace(value.InvoiceMark) && !value.MarkSourceInvoiceId.HasValue;
         }
 
+        public static bool CanReissueWithoutCancelledCoupon(MyDieselCouponCaseRecord value,
+            IEnumerable<MyDieselAttemptRecord> attempts)
+        {
+            if (value == null || attempts == null || !IsUnissuedCoupon(value) ||
+                value.BlocksInvoice || value.BlocksCouponReuse ||
+                (value.LocalStage != MyDieselCaseStage.Final && value.LocalStage != MyDieselCaseStage.Dismissed))
+                return false;
+
+            var remoteStatus = MyDieselCouponStates.Parse(value.RemoteStatus);
+            if (remoteStatus != MyDieselCouponStatus.Cancelled)
+                return false;
+
+            // A later successful lookup can settle a previous uncertain reservation.
+            // A redemption request or an unresolved later mutation cannot be discarded.
+            var evidence = attempts.ToArray();
+            var cancellation = evidence.LastOrDefault(attempt =>
+                attempt.Operation == MyDieselOperation.Query || attempt.Operation == MyDieselOperation.Release);
+            if (cancellation?.State != MyDieselOperationState.Succeeded ||
+                string.IsNullOrWhiteSpace(cancellation.ResponseBody) ||
+                evidence.Any(attempt => attempt.Operation == MyDieselOperation.Redeem ||
+                    (attempt.UpdatedUtc > cancellation.UpdatedUtc &&
+                        (attempt.State == MyDieselOperationState.Prepared || attempt.State == MyDieselOperationState.Sending ||
+                         attempt.State == MyDieselOperationState.Unknown))))
+                return false;
+
+            var coupon = ReadCouponInfo(cancellation.ResponseBody);
+            return coupon?.KnownStatus == MyDieselCouponStatus.Cancelled && coupon.Code == value.CouponCode;
+        }
+
         public static bool CanDismissInvalid(MyDieselCouponCaseRecord value,
             System.Collections.Generic.IEnumerable<MyDieselAttemptRecord> attempts)
         {

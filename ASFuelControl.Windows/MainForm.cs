@@ -190,6 +190,7 @@ namespace ASFuelControl.Windows
             try
             {
                 controller.CheckForDatabaseUpdate();
+                Threads.SharedInvoicingSettings.EnsureApplicationOptionsOnStartup();
                 bool applicationLocked = Data.Implementation.OptionHandler.Instance.GetIntOption("ApplicationLocked", 777) != 777;
                 SetLockPanelVisible(applicationLocked);
                 Exedron.MyData.Settings.IsActive = Data.Implementation.OptionHandler.Instance.GetBoolOption("MyDataIsActive", false);

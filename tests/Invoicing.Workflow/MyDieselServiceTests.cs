@@ -114,6 +114,7 @@ internal static partial class Program
             Check(store.CanAttachNewCoupon(invoiceId),
                 "Dismissed expired coupon prevents adding a replacement.");
         });
+        Test("date reissue requires matching authoritative myDiesel cancellation", CancelledCouponForDateReissue);
         Test("stale expired response can be removed without repeating myDiesel query", () =>
         {
             var factory = new DieselFactory();
@@ -771,6 +772,42 @@ internal static partial class Program
     private static MyDieselScope Scope() { return new MyDieselScope(FiscalEnvironment.Test, "998877665", 1, "uat-fixture", "AMD-1"); }
     private static MyDieselCallResult<MyDieselCouponInfo> Unknown(MyDieselOperation operation)
     { return new MyDieselCallResult<MyDieselCouponInfo> { Operation = operation, State = MyDieselOperationState.Unknown, CommunicationError = "fixture.timeout" }; }
+    private static void CancelledCouponForDateReissue()
+    {
+        string couponCode = "ABNT-1108-4031-5521-0302";
+        var coupon = new MyDieselCouponCaseRecord {
+            CouponCode = couponCode, RemoteStatus = "CANCELLED", LocalStage = MyDieselCaseStage.Final
+        };
+        var cancelledInfo = new MyDieselCouponInfo { Code = couponCode, CouponStatus = "CANCELLED" };
+        var response = new { success = true, data = cancelledInfo };
+        var responseBody = Newtonsoft.Json.JsonConvert.SerializeObject(response);
+        var lookup = new MyDieselAttemptRecord {
+            Operation = MyDieselOperation.Query, State = MyDieselOperationState.Succeeded,
+            ResponseBody = responseBody, UpdatedUtc = DateTime.UtcNow
+        };
+        var attempts = new[] { lookup };
+        bool canReissue = MyDieselCouponService.CanReissueWithoutCancelledCoupon(coupon, attempts);
+        Check(canReissue, "Confirmed matching cancellation should allow reissue without the coupon.");
+
+        coupon.InvoiceMark = "400001234567890";
+        canReissue = MyDieselCouponService.CanReissueWithoutCancelledCoupon(coupon, attempts);
+        Check(!canReissue, "A coupon with an invoice MARK cannot be discarded.");
+        coupon.InvoiceMark = null;
+
+        coupon.BlocksInvoice = true;
+        canReissue = MyDieselCouponService.CanReissueWithoutCancelledCoupon(coupon, attempts);
+        Check(!canReissue, "An unresolved coupon must still block reissue.");
+        coupon.BlocksInvoice = false;
+
+        lookup.State = MyDieselOperationState.Unknown;
+        canReissue = MyDieselCouponService.CanReissueWithoutCancelledCoupon(coupon, attempts);
+        Check(!canReissue, "An unknown lookup does not confirm cancellation.");
+        lookup.State = MyDieselOperationState.Succeeded;
+        coupon.RemoteStatus = "EXPIRED";
+        canReissue = MyDieselCouponService.CanReissueWithoutCancelledCoupon(coupon, attempts);
+        Check(!canReissue, "This reissue rule is limited to cancelled coupons.");
+    }
+
     private static MyDieselCallResult<MyDieselCouponInfo> Success(MyDieselOperation operation, MyDieselCouponCaseRecord row, string status, bool redeemable)
     {
         return new MyDieselCallResult<MyDieselCouponInfo> { Operation = operation, State = MyDieselOperationState.Succeeded, HttpStatus = 200,

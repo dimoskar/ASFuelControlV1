@@ -17,13 +17,14 @@ namespace ASFuelControl.Invoicing.Persistence
         private readonly ConditionalWeakTable<T, Stamp> stamps = new ConditionalWeakTable<T, Stamp>();
         internal SubmissionJournal(SqlFiscalDatabase database, string provider, string routingContext = null)
         { this.database = database; this.provider = provider; this.routingContext = routingContext; }
-        internal T Load(Guid invoiceId, Func<T, bool> scopeMatches)
+        internal T Load(Guid invoiceId, Func<T, bool> scopeMatches, Guid? supersededDateRejection = null)
         {
             using (database.EnterInvoice(invoiceId))
             {
                 var entries = database.Load(database.InvoiceLease(invoiceId), "Submission");
                 var entry = entries.LastOrDefault();
                 if (entry == null) return null;
+                if (entry.State == "Rejected" && entry.Id == supersededDateRejection) return null;
                 var prefix = provider + "|";
                 if (!entry.Scope.StartsWith(prefix, StringComparison.Ordinal))
                 {
@@ -378,9 +379,22 @@ namespace ASFuelControl.Invoicing.Persistence
     {
         private readonly SqlFiscalDatabase database;
         private readonly SubmissionJournal<IlydaSubmission> journal;
-        public SqlIlydaSubmissionStore(SqlFiscalDatabase database, string routingContext = null) { this.database = database; journal = new SubmissionJournal<IlydaSubmission>(database, "Ilyda.Direct", routingContext); }
+        private readonly Guid? supersededDateRejection;
+        public SqlIlydaSubmissionStore(SqlFiscalDatabase database, string routingContext = null)
+            : this(database, routingContext, null)
+        {
+        }
+        public SqlIlydaSubmissionStore(SqlFiscalDatabase database, string routingContext, Guid? supersededDateRejection)
+        {
+            this.database = database;
+            this.supersededDateRejection = supersededDateRejection;
+            journal = new SubmissionJournal<IlydaSubmission>(database, "Ilyda.Direct", routingContext);
+        }
         public IDisposable Acquire(Guid invoiceId) { return database.EnterInvoice(invoiceId); }
-        public IlydaSubmission Load(Guid invoiceId) { return journal.Load(invoiceId, value => true); }
+        public IlydaSubmission Load(Guid invoiceId)
+        {
+            return journal.Load(invoiceId, value => true, supersededDateRejection);
+        }
         public void Save(IlydaSubmission attempt)
         { journal.Save(attempt, attempt.InvoiceId, attempt.AttemptId, SqlFiscalDatabase.Json(new { attempt.TestMode, attempt.IssuerVat }), attempt.RequestJson, attempt.State, DateTime.UtcNow); }
     }

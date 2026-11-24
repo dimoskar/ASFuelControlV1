@@ -397,6 +397,7 @@
             this.radButton1.Size = new System.Drawing.Size(218, 154);
             this.radButton1.TabIndex = 5;
             this.radButton1.Text = "Εκτύπωση Παραστατικού";
+            this.radButton1.TextWrap = true;
             this.radButton1.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageAboveText;
             this.radButton1.Click += new System.EventHandler(this.radButton1_Click);
             // 

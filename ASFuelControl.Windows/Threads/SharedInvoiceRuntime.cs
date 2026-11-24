@@ -549,12 +549,12 @@ namespace ASFuelControl.Windows.Threads
         private sealed class Source : IInvoiceWorkflowSource
         {
             private readonly bool printRequested, historicalPrinted,
-                replaceLegacyFiscalEvidence;
+                replaceLegacyFiscalEvidence, preserveSavedAmounts;
             private readonly string selectedPrinter;
             private readonly int? paymentTypeOverride;
             internal Source(bool printRequested, bool historicalPrinted = false, string selectedPrinter = null,
                 int? paymentTypeOverride = null,
-                bool replaceLegacyFiscalEvidence = false)
+                bool replaceLegacyFiscalEvidence = false, bool preserveSavedAmounts = false)
             {
                 this.printRequested = printRequested;
                 this.historicalPrinted = historicalPrinted;
@@ -562,6 +562,7 @@ namespace ASFuelControl.Windows.Threads
                 this.paymentTypeOverride = paymentTypeOverride;
                 this.replaceLegacyFiscalEvidence =
                     replaceLegacyFiscalEvidence;
+                this.preserveSavedAmounts = preserveSavedAmounts;
             }
             public InvoiceWorkflowSnapshot Prepare(IFiscalDocumentLease lease)
             {
@@ -594,7 +595,7 @@ namespace ASFuelControl.Windows.Threads
                     // workflow snapshot freezes the print/provider/signing payloads.
                     // Existing snapshots are reused by retries and reprints, while a
                     // historical printed invoice must retain its originally issued data.
-                    if (!historicalPrinted && !paymentTypeOverride.HasValue)
+                    if (!historicalPrinted && !paymentTypeOverride.HasValue && !preserveSavedAmounts)
                     {
                         invoice.RecalculateInvoice();
                         db.SaveChanges();

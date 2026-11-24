@@ -44,6 +44,11 @@ namespace ASFuelControl.Windows.Threads
         internal bool VoidedPaymentRequiresPaymentMethodChange;
         internal bool IssueDateMismatchRejected;
         internal bool CanReissueAfterIssueDateMismatch;
+        internal bool IssueDateReissuePrepared;
+        internal Guid? IssueDateRejectedSubmissionId;
+        internal ProviderRoute IssueDateReissueProvider;
+        internal Guid? CancelledMyDieselCouponCaseId;
+        internal decimal? IssueDateReissueTotal;
         internal string IssueDateReissueBlockReason;
         internal int PaymentType;
         internal string State(string family) => Attempts.LastOrDefault(a => a.Family == family)?.State ?? "Δεν ξεκίνησε";
@@ -147,11 +152,12 @@ namespace ASFuelControl.Windows.Threads
                         invoice?.IsPrinted == true && invoice.Number > 0;
                     status.PaymentType = invoice?.PaymentType ??
                         (int)Common.Enumerators.PaymentTypeEnum.Cash;
+                    SharedInvoiceRoute currentRoute = null;
                     if (entries.Length > 0 && invoice != null)
                     {
                         try
                         {
-                            SharedInvoiceRoute currentRoute = settings.Value.Route(invoice);
+                            currentRoute = settings.Value.Route(invoice);
                             status.ConfiguredProvider = currentRoute.Provider;
                         }
                         catch
@@ -160,7 +166,7 @@ namespace ASFuelControl.Windows.Threads
                         }
                     }
                     status.CanChangePaymentMethod = PaymentMethodCanChange(db,invoice,status,entries);
-                    AssessIssueDateMismatchReissue(db,invoice,status,entries);
+                    AssessIssueDateMismatchReissue(db, invoice, status, entries, currentRoute);
                     if (status.Snapshot == null && entries.Length == 0)
                     {
                         bool hasLegacy = db.MyDataInvoices.Any(i => i.InvoiceId == id);
@@ -191,13 +197,15 @@ namespace ASFuelControl.Windows.Threads
             return status;
         }
         private static void AssessIssueDateMismatchReissue(Data.DatabaseModel db,
-            Data.Invoice invoice, SharedInvoiceStatus status, FiscalAttemptEvidence[] entries)
+            Data.Invoice invoice, SharedInvoiceStatus status, FiscalAttemptEvidence[] entries,
+            SharedInvoiceRoute currentRoute)
         {
             var snapshot = status?.Snapshot;
             var savedInvoice = snapshot?.Invoice?.Invoice;
             var submission = entries.LastOrDefault(entry => entry.Family == "Submission");
             status.IssueDateMismatchRejected = ProviderSubmissionService.IsIssueDateMismatchRejection(submission);
             if (!status.IssueDateMismatchRejected) return;
+            status.IssueDateRejectedSubmissionId = submission.AttemptId;
             Action<string> block = reason => status.IssueDateReissueBlockReason = reason;
             if (invoice == null || savedInvoice == null || snapshot?.Provider == null || snapshot.LocalOnly)
             { block("Δεν υπάρχει πλήρης αποθηκευμένη ροή παρόχου για ασφαλή επανέκδοση."); return; }
@@ -208,8 +216,6 @@ namespace ASFuelControl.Windows.Threads
             { block("Υπάρχει ιστορικό σήμανσης που δεν μπορεί να αντικατασταθεί με ασφάλεια."); return; }
             if (snapshot.Payment != null || entries.Any(entry => entry.Family == "Payment" || entry.Family == "ProviderSession"))
             { block("Υπάρχει συναλλαγή POS/IRIS ή υπογραφή πληρωμής. Πρέπει πρώτα να συμφωνηθεί η ακύρωση ή επανασύνδεσή της με τη νέα φορολογική ταυτότητα."); return; }
-            if (snapshot.MyDieselCouponCaseId.HasValue || entries.Any(entry => entry.Family == "MyDiesel"))
-            { block("Υπάρχει υπόθεση myDiesel. Πρέπει πρώτα να ανακτηθεί ή να διορθωθεί η κατάστασή της."); return; }
             if (invoice.Number <= 0)
             { block("Το παραστατικό δεν έχει αποθηκευμένο αρχικό αριθμό."); return; }
             if (!string.IsNullOrWhiteSpace(invoice.InvoiceSignature) ||
@@ -217,26 +223,89 @@ namespace ASFuelControl.Windows.Threads
             { block("Το παραστατικό έχει ήδη αποθηκευμένη σήμανση ή QR."); return; }
             if (db.MyDataInvoices.Any(value => value.InvoiceId == invoice.InvoiceId && value.Mark > 0))
             { block("Το παραστατικό έχει ήδη MARK."); return; }
-            var other = entries.FirstOrDefault(entry =>
-                (entry.Family != "Submission" || entry.State != "Rejected") &&
-                (!signedDirectMyData || entry.Family != "Signing" ||
-                    entry.State != "Signed"));
+            var other = SqlInvoiceWorkflowStore.FindIssueDateReissueBlocker(invoice.InvoiceId, entries, signedDirectMyData);
+            if (other?.State == "RetryAuthorized")
+            { block("Η προηγούμενη έγκριση επανάληψης δεν αντιστοιχεί σε απορριφθείσα διαβίβαση με την ίδια ταυτότητα παρόχου. Ελέγξτε την αρχική διαβίβαση στον πάροχο."); return; }
             if (other != null)
             { block("Υπάρχει πρόσθετο φορολογικό ιστορικό: " + other.Family + " / " + other.State + "."); return; }
             bool originalIdentity = invoice.Number == savedInvoice.Number &&
                 string.Equals(invoice.Series ?? string.Empty,savedInvoice.Series ?? string.Empty,
                     StringComparison.Ordinal) && invoice.TransactionDate == savedInvoice.PrintedDateTime;
-            // If the process stopped immediately after allocating the confirmed
-            // replacement number, allow the operator to complete the same recovery
-            // rather than consuming another number.
+            // The host row can have an allocated replacement even if the process
+            // stopped before freezing the new request.
             bool pendingReplacement = invoice.Number > savedInvoice.Number &&
                 string.Equals(invoice.Series ?? string.Empty,savedInvoice.Series ?? string.Empty,
-                    StringComparison.Ordinal) && invoice.TransactionDate.Date == DateTime.Today;
+                    StringComparison.Ordinal) && invoice.TransactionDate.Date <= DateTime.Today;
+            var couponStore = new SqlMyDieselStore(sql.Value);
+            var blockingCoupon = couponStore.FindBlockingByInvoice(invoice.InvoiceId);
+            if (blockingCoupon != null || entries.Any(entry => entry.Family == "MyDiesel"))
+            { block("Η υπόθεση myDiesel χρειάζεται επιβεβαίωση ακύρωσης πριν από την επανέκδοση."); return; }
+
+            var previousReissue = snapshot.IssueDateReissues?.LastOrDefault();
+            bool previouslyPrepared = previousReissue?.RejectedSubmissionAttemptId == submission.AttemptId &&
+                previousReissue.Number == savedInvoice.Number && previousReissue.IssueDate == savedInvoice.PrintedDateTime &&
+                !snapshot.MyDieselCouponCaseId.HasValue;
+            if (originalIdentity && previouslyPrepared && invoice.TransactionDate.Date == DateTime.Today)
+            {
+                status.IssueDateReissueProvider = snapshot.Provider;
+                status.IssueDateReissuePrepared = true;
+                status.CanReissueAfterIssueDateMismatch = true;
+                return;
+            }
             if (!originalIdentity && !pendingReplacement)
             { block("Ο αποθηκευμένος αριθμός, η σειρά ή η ημερομηνία έχουν ήδη αλλάξει. Απαιτείται έλεγχος πριν από νέα αρίθμηση."); return; }
             if (originalIdentity && invoice.TransactionDate.Date >= DateTime.Today)
             { block("Η αποθηκευμένη ημερομηνία δεν είναι παλαιότερη από τη σημερινή."); return; }
+
+            var destination = currentRoute?.Provider;
+            if (currentRoute == null || currentRoute.LocalOnly || destination == null ||
+                !ProviderSubmissionService.HasSameIssuerAndEnvironment(snapshot.Provider, destination) ||
+                (signedDirectMyData ? !SameReissueDestination(snapshot.Provider, destination) : currentRoute.Signing != null))
+            { block("Η νέα διαβίβαση απαιτεί ρυθμισμένο πάροχο για τον ίδιο εκδότη, υποκατάστημα και περιβάλλον. Η υπογεγραμμένη διαβίβαση απαιτεί την αρχική διαδρομή."); return; }
+
+            if (snapshot.MyDieselCouponCaseId.HasValue)
+            {
+                var couponCaseId = snapshot.MyDieselCouponCaseId.Value;
+                using (var couponLease = couponStore.Acquire(couponCaseId))
+                {
+                    var coupon = ReadCancelledReissueCoupon(couponStore, couponLease, snapshot);
+                    if (coupon == null)
+                    { block("Η ακύρωση του κουπονιού myDiesel δεν έχει επιβεβαιωθεί στο ιστορικό της υπόθεσης."); return; }
+
+                    var total = PendingMyDieselSelectionStore.PreviewCancelledExciseDiscount(invoice,
+                        savedInvoice, coupon, pendingReplacement);
+                    if (!total.HasValue)
+                    { block("Το ποσό της έκπτωσης myDiesel δεν συμφωνεί με τις αποθηκευμένες αξίες. Απαιτείται έλεγχος της έκπτωσης."); return; }
+                    status.CancelledMyDieselCouponCaseId = couponCaseId;
+                    status.IssueDateReissueTotal = total;
+                }
+            }
+            status.IssueDateReissueProvider = destination;
             status.CanReissueAfterIssueDateMismatch = true;
+        }
+
+        private static bool SameReissueDestination(ProviderRoute left, ProviderRoute right)
+        {
+            var leftJson = JsonConvert.SerializeObject(left);
+            var rightJson = JsonConvert.SerializeObject(right);
+            return string.Equals(leftJson, rightJson, StringComparison.Ordinal);
+        }
+
+        private static MyDieselCouponCaseRecord ReadCancelledReissueCoupon(SqlMyDieselStore store,
+            IFiscalDocumentLease lease, InvoiceWorkflowSnapshot snapshot)
+        {
+            var coupon = store.Load(lease);
+            var scope = snapshot.MyDieselScope;
+            if (coupon == null || coupon.InvoiceId != snapshot.InvoiceId ||
+                coupon.CouponCaseId != snapshot.MyDieselCouponCaseId || scope == null ||
+                coupon.Environment != scope.Environment || coupon.CompanyVat != scope.CompanyVat ||
+                coupon.ReservedBranchNum != scope.BranchNum || coupon.CredentialProfileId != scope.CredentialProfileId ||
+                coupon.ReservedStationAmdika != scope.StationAmdika ||
+                coupon.ExciseDiscountPerLitre != snapshot.MyDieselExciseDiscountPerLitre)
+                return null;
+
+            var attempts = store.LoadAttempts(lease);
+            return MyDieselCouponService.CanReissueWithoutCancelledCoupon(coupon, attempts) ? coupon : null;
         }
 
         private static bool IsSignedDirectMyDataReissue(
@@ -597,22 +666,43 @@ namespace ASFuelControl.Windows.Threads
                     retryDeclinedPayment: status.State("Payment") == "Declined" || status.State("Payment") == "Failed");
             }
         }
-        internal static InvoiceWorkflowResult ReissueAfterIssueDateMismatch(Guid id)
+        internal static InvoiceWorkflowResult ReissueAfterIssueDateMismatch(Guid id, SharedInvoiceStatus confirmed)
         {
             using (var lease = sql.Value.EnterInvoice(id))
             {
                 var status = ReadStatus(id);
-                if (status?.CanReissueAfterIssueDateMismatch != true)
+                if (status?.CanReissueAfterIssueDateMismatch != true ||
+                    status.IssueDateRejectedSubmissionId != confirmed.IssueDateRejectedSubmissionId ||
+                    status.CancelledMyDieselCouponCaseId != confirmed.CancelledMyDieselCouponCaseId ||
+                    status.IssueDateReissueTotal != confirmed.IssueDateReissueTotal ||
+                    !SameReissueDestination(status.IssueDateReissueProvider, confirmed.IssueDateReissueProvider) ||
+                    status.IssueDateReissuePrepared != confirmed.IssueDateReissuePrepared)
                     throw new InvalidOperationException(
                         "Το παραστατικό δεν είναι πλέον διαθέσιμο για επανέκδοση λόγω ημερομηνίας. Ανανεώστε τη σύνοψη και ελέγξτε το ιστορικό.");
                 var saved = status.Snapshot;
-                var savedInvoice = saved.Invoice.Invoice;
                 bool supersedeSignedRequest = IsSignedDirectMyDataReissue(
                     saved, status.Attempts);
+                var replacement = status.IssueDateReissuePrepared ? saved : PrepareIssueDateReissue(lease, status, supersedeSignedRequest);
+                var prepared = new PreparedWorkflowSource(replacement);
+                return workflow.Value.ProcessIssueDateReissue(id, prepared, supersedeSignedRequest);
+            }
+        }
+
+        private static InvoiceWorkflowSnapshot PrepareIssueDateReissue(IFiscalDocumentLease lease,
+            SharedInvoiceStatus status, bool supersedeSignedRequest)
+        {
+            var saved = status.Snapshot;
+            var savedInvoice = saved.Invoice.Invoice;
+            var id = saved.InvoiceId;
+            var couponStore = new SqlMyDieselStore(sql.Value);
+            var store = new SqlInvoiceWorkflowStore(sql.Value);
+            var cancelledCouponId = status.CancelledMyDieselCouponCaseId;
+            using (var couponLease = cancelledCouponId.HasValue ? couponStore.Acquire(cancelledCouponId.Value) : null)
+            {
                 var previousNumber = savedInvoice.Number;
                 var previousSeries = savedInvoice.Series ?? string.Empty;
                 var previousIssueDate = savedInvoice.PrintedDateTime;
-                var currentIssueDate = DateTime.Now;
+                var currentIssueDate = new System.Data.SqlTypes.SqlDateTime(DateTime.Now).Value;
                 int number;
                 string series;
                 DateTime issueDate;
@@ -622,10 +712,20 @@ namespace ASFuelControl.Windows.Threads
                     bool originalIdentity = invoice.Number == previousNumber &&
                         string.Equals(invoice.Series ?? string.Empty,previousSeries,StringComparison.Ordinal) &&
                         invoice.TransactionDate == previousIssueDate;
-                    if (originalIdentity)
+                    if (couponLease != null)
                     {
-                        number = new SqlInvoiceWorkflowStore(sql.Value).AllocateIssueDateReissueIdentity(
-                            lease,previousNumber,previousSeries,previousIssueDate,currentIssueDate);
+                        var coupon = ReadCancelledReissueCoupon(couponStore, couponLease, saved);
+                        var verifiedTotal = coupon == null ? null : PendingMyDieselSelectionStore.PreviewCancelledExciseDiscount(
+                            invoice, savedInvoice, coupon, !originalIdentity);
+                        if (verifiedTotal != status.IssueDateReissueTotal)
+                            throw new InvalidOperationException("Τα επιβεβαιωμένα στοιχεία του κουπονιού myDiesel άλλαξαν.");
+                    }
+                    if (originalIdentity || invoice.TransactionDate.Date < currentIssueDate.Date)
+                    {
+                        int allocatedFrom = invoice.Number;
+                        var allocatedFromDate = invoice.TransactionDate;
+                        number = store.AllocateIssueDateReissueIdentity(
+                            lease, allocatedFrom, previousSeries, allocatedFromDate, currentIssueDate);
                         series = previousSeries;
                         issueDate = currentIssueDate;
                     }
@@ -637,9 +737,14 @@ namespace ASFuelControl.Windows.Threads
                         series = invoice.Series ?? string.Empty;
                         issueDate = invoice.TransactionDate;
                     }
+                    if (couponLease != null && invoice.TotalAmount != status.IssueDateReissueTotal)
+                        PendingMyDieselSelectionStore.ClearExciseDiscount(id);
                 }
 
-                var replacement = new Source(false).Prepare(lease);
+                var previousPreparation = saved.IssueDateReissues?.LastOrDefault();
+                bool previousWasNeverSubmitted = previousPreparation?.RejectedSubmissionAttemptId == status.IssueDateRejectedSubmissionId;
+                var source = new Source(false, preserveSavedAmounts: cancelledCouponId.HasValue || previousWasNeverSubmitted);
+                var replacement = source.Prepare(lease);
                 if (replacement?.Provider == null || replacement.LocalOnly ||
                     replacement.Payment != null ||
                     replacement.MyDieselCouponCaseId.HasValue)
@@ -653,24 +758,27 @@ namespace ASFuelControl.Windows.Threads
                     !supersedeSignedRequest && replacement.Signing != null)
                     throw new InvalidOperationException(
                         "Η νέα έκδοση δεν διατηρεί την ίδια ασφαλή συσκευή σήμανσης.");
-                if (!SameProviderIdentity(saved.Provider,replacement.Provider))
+                if (!SameReissueDestination(status.IssueDateReissueProvider, replacement.Provider))
                     throw new InvalidOperationException(
-                        "Η νέα έκδοση πρέπει να χρησιμοποιήσει τον ίδιο πάροχο, εκδότη και περιβάλλον.");
+                        "Η διαδρομή διαβίβασης άλλαξε μετά την επιβεβαίωση. Ανανεώστε τη σύνοψη πριν συνεχίσετε.");
                 var replacementInvoice = replacement.Invoice?.Invoice;
                 if (replacementInvoice == null || replacementInvoice.Number != number ||
                     !string.Equals(replacementInvoice.Series ?? string.Empty,series,StringComparison.Ordinal) ||
                     replacementInvoice.PrintedDateTime != issueDate)
                     throw new InvalidOperationException(
                         "Η νέα φορολογική ταυτότητα δεν συμφωνεί με τον αριθμό και την ημερομηνία που αποθηκεύτηκαν.");
+                if (cancelledCouponId.HasValue && (replacementInvoice.TotalAmount != status.IssueDateReissueTotal ||
+                    replacementInvoice.DiscountAmount != 0))
+                    throw new InvalidOperationException("Το νέο ποσό δεν συμφωνεί με την επιβεβαιωμένη αφαίρεση της έκπτωσης myDiesel.");
 
-                // Keep immutable routing/printer choices. Only the identity-derived
-                // provider and printable payloads are regenerated from the host row.
-                replacement.Provider = saved.Provider;
+                // Keep the saved printer and freeze the provider confirmed by the operator.
                 replacement.PrintDestination = saved.PrintDestination;
                 replacement.PrintFormat = saved.PrintFormat;
                 replacement.Version = Math.Max(saved.Version,replacement.Version);
                 replacement.PaymentMethodChanges = saved.PaymentMethodChanges;
                 replacement.DispatchDateChanges = saved.DispatchDateChanges;
+                replacement.MyDieselDetachments = saved.MyDieselDetachments;
+                replacement.SubmissionReceiverChanges = saved.SubmissionReceiverChanges;
                 replacement.IssueDateReissues = saved.IssueDateReissues == null
                     ? new System.Collections.Generic.List<InvoiceIssueDateReissue>()
                     : new System.Collections.Generic.List<InvoiceIssueDateReissue>(saved.IssueDateReissues);
@@ -679,22 +787,34 @@ namespace ASFuelControl.Windows.Threads
                 if (!string.Equals(oldModel.InvoiceHeader.InvoiceType,newModel.InvoiceHeader.InvoiceType,
                     StringComparison.Ordinal))
                     throw new InvalidOperationException("Η επανέκδοση δεν επιτρέπεται να αλλάξει τύπο myDATA.");
-                replacement.IssueDateReissues.Add(new InvoiceIssueDateReissue {
+                var change = new InvoiceIssueDateReissue {
+                    RejectedSubmissionAttemptId = status.IssueDateRejectedSubmissionId,
+                    PreviousProvider = saved.Provider,
+                    Provider = replacement.Provider,
+                    CancelledMyDieselCouponCaseId = cancelledCouponId,
+                    RemovedMyDieselDiscount = status.IssueDateReissueTotal - savedInvoice.TotalAmount,
                     PreviousNumber = previousNumber, PreviousSeries = previousSeries,
                     PreviousIssueDate = previousIssueDate, Number = number, Series = series,
                     IssueDate = issueDate, InvoiceType = oldModel.InvoiceHeader.InvoiceType,
                     ChangedBy = Program.CurrentUserName ?? Environment.UserName,
                     ChangedUtc = DateTime.UtcNow,
                     Reason = "Ο πάροχος απέρριψε την αρχική ημερομηνία έκδοσης ως μη τρέχουσα."
-                });
-                var store = new SqlInvoiceWorkflowStore(sql.Value);
+                };
+                if (previousWasNeverSubmitted)
+                {
+                    change.PreviousProvider = previousPreparation.PreviousProvider ?? saved.Provider;
+                    change.PreviousNumber = previousPreparation.PreviousNumber;
+                    change.PreviousSeries = previousPreparation.PreviousSeries;
+                    change.PreviousIssueDate = previousPreparation.PreviousIssueDate;
+                    change.CancelledMyDieselCouponCaseId = previousPreparation.CancelledMyDieselCouponCaseId;
+                    change.RemovedMyDieselDiscount = previousPreparation.RemovedMyDieselDiscount;
+                }
+                replacement.IssueDateReissues.Add(change);
                 var original = store.Load(lease);
                 var replacementBytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(replacement));
                 store.ReplaceAfterIssueDateReissue(lease, original,
                     replacementBytes, supersedeSignedRequest);
-                var replacementSource = new PreparedWorkflowSource(replacement);
-                return workflow.Value.ProcessIssueDateReissue(id,
-                    replacementSource, supersedeSignedRequest);
+                return replacement;
             }
         }
         internal static InvoiceWorkflowResult AuthorizeAndResumeSubmission(Guid id)

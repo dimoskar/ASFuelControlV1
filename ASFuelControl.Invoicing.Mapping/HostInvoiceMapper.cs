@@ -30,6 +30,11 @@ namespace ASFuelControl.Invoicing.Mapping
                 type.TransactionType == 0 && type.IsCancelation != true;
         }
 
+        public static bool IsSelfSupplyDocument(Data.InvoiceType type)
+        {
+            return type != null && type.OfficialEnumerator == 178;
+        }
+
         public static bool IsDeliveryDocument(Data.InvoiceType type)
         {
             return type != null && (type.OfficialEnumerator == 158 ||
@@ -74,6 +79,7 @@ namespace ASFuelControl.Invoicing.Mapping
             bool movementOnly = IsDeliveryDocument(source.InvoiceType);
             bool delivery = movementOnly || input.InvoiceSeries.IsDeliveryNote;
             bool selfDelivery = IsSelfDeliveryDocument(source.InvoiceType);
+            bool selfSupply = IsSelfSupplyDocument(source.InvoiceType);
             if (source.InvoiceType.NeedsVehicle == true)
                 Require(source.VehicleId.HasValue && source.VehicleId.Value != Guid.Empty,
                     "The invoice type requires a selected vehicle.");
@@ -81,8 +87,8 @@ namespace ASFuelControl.Invoicing.Mapping
                 string.Equals(Clean(input.Trader.TaxRegistrationId), Clean(company.CompanyTaxId),
                     StringComparison.OrdinalIgnoreCase);
             Require(Clean(company.CompanyTaxId) != null, "Company VAT is missing.");
-            Require(!sameVat || selfDelivery,
-                "Same-VAT/self-supply documents require the separate 6.1 policy and are not enabled.");
+            Require(!sameVat || selfDelivery || selfSupply,
+                "For self-supply, select the dedicated 6.1 invoice type.");
             Require(!selfDelivery || sameVat,
                 "The internal delivery document requires the counterpart VAT number to match the issuer VAT number.");
             Require(source.InvoiceLines.Count > 0, "The invoice has no lines.");
@@ -134,7 +140,7 @@ namespace ASFuelControl.Invoicing.Mapping
             Require(services || input.InvoiceLines.All(l => l.SalesItem.SalesItemType != 2),
                 "Mixed goods and services require an explicit document policy and are not enabled.");
             Require(!delivery || !services, "A service cannot be issued as a delivery note.");
-            if (services) input.InvoiceSeries.InvoiceType.MyDataDocumentKind = (int)MyDataDocumentKind.Services;
+            if (services && !selfSupply) input.InvoiceSeries.InvoiceType.MyDataDocumentKind = (int)MyDataDocumentKind.Services;
             input.NettoAmount = input.InvoiceLines.Sum(l => l.NetAmount.Value);
             input.DiscountAmount = input.InvoiceLines.Sum(l => l.DiscountAmount.Value);
             input.VATAmount = movementOnly ? 0 : Required(source.VatAmount, "VAT total");
@@ -198,7 +204,7 @@ namespace ASFuelControl.Invoicing.Mapping
                     "Τα στοιχεία ταυτοποίησης του αρχικού παραστατικού δεν είναι πλήρη.");
                 Require(parent.InvoiceLines.Count > 0,
                     "Δεν έχουν φορτωθεί οι γραμμές του αρχικού παραστατικού ώστε να προσδιοριστεί ο τύπος του.");
-                if (parent.InvoiceLines.Count > 0 && parent.InvoiceLines.All(l => l.FuelType != null && Item(l.FuelType, context).SalesItemType == 2))
+                if (!IsSelfSupplyDocument(parent.InvoiceType) && parent.InvoiceLines.Count > 0 && parent.InvoiceLines.All(l => l.FuelType != null && Item(l.FuelType, context).SalesItemType == 2))
                     parentInput.InvoiceSeries.InvoiceType.MyDataDocumentKind = (int)MyDataDocumentKind.Services;
                 var t = evidence.Transmission;
                 return new InvoiceParent { Invoice = parentInput, Transmission = new TransmissionEvidence
@@ -275,6 +281,8 @@ namespace ASFuelControl.Invoicing.Mapping
             var t = source.Trader;
             bool movementOnly = IsDeliveryDocument(source.InvoiceType);
             bool invoiceWithDelivery = IsInvoiceWithDelivery(source.InvoiceType);
+            bool selfSupply = IsSelfSupplyDocument(source.InvoiceType);
+            var documentKind = selfSupply ? MyDataDocumentKind.SelfSupply : movementOnly ? MyDataDocumentKind.Delivery : MyDataDocumentKind.Goods;
             return new InvoiceInput
             {
                 InvoiceId = source.InvoiceId,
@@ -290,7 +298,7 @@ namespace ASFuelControl.Invoicing.Mapping
                 // Do not fall back to the trader's current supply number for a saved invoice.
                 InvoiceSeries = new InvoiceSeriesInput { Series = Clean(source.Series), IsDeliveryNote = invoiceWithDelivery,
                     InvoiceType = new InvoiceTypeInput { IsRetail = !context.WholesaleCodes.Contains(source.InvoiceType.OfficialEnumerator),
-                        MyDataDocumentKind = (int)(movementOnly ? MyDataDocumentKind.Delivery : MyDataDocumentKind.Goods),
+                        MyDataDocumentKind = (int)documentKind,
                         InvoiceTypeMode = IsCancellationDocument(source.InvoiceType) ? InvoiceMode.Cancel :
                             source.InvoiceType.IsCancelation == true ? InvoiceMode.Credit : InvoiceMode.Normal } }
             };

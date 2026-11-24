@@ -106,6 +106,11 @@ namespace ASFuelControl.Invoicing
     }
     public sealed class InvoiceIssueDateReissue
     {
+        public Guid? RejectedSubmissionAttemptId { get; set; }
+        public ProviderRoute PreviousProvider { get; set; }
+        public ProviderRoute Provider { get; set; }
+        public Guid? CancelledMyDieselCouponCaseId { get; set; }
+        public decimal? RemovedMyDieselDiscount { get; set; }
         public int PreviousNumber { get; set; }
         public string PreviousSeries { get; set; }
         public DateTime PreviousIssueDate { get; set; }

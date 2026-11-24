@@ -33,6 +33,7 @@ namespace ASFuelControl.VirtualDevices
         public Guid VehicleId { set; get; }
         public Guid FillingFuelTypeId { set; get; }
         public Guid FillingOperationId { set; get; }
+        public string FillingOperationErrorSummary { get; set; }
 
         public bool FillingOperationRecoveryPending
         {

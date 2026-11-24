@@ -53,6 +53,7 @@ namespace Exedron.Invoicing.Core
             if (requireIssuedIdentity)
                 Require(invoice.Number > 0 && invoice.PrintedDateTime != default(DateTime), "The invoice number or issue date is missing.");
             var type = invoice.InvoiceSeries.InvoiceType;
+            bool selfSupply = invoiceType == "6.1";
             bool retail = type.IsRetail;
             bool foreignVatExemption = InvoiceTypeResolver.UsesForeignVatExemption(
                 invoice, country);
@@ -66,7 +67,17 @@ namespace Exedron.Invoicing.Core
                 "A service invoice cannot also be a delivery note. Check the series configuration.");
             var customer = invoice.Trader;
             string countryCode = country.CountryCode.Trim().ToUpperInvariant();
-            Require(retail || Clean(customer.TaxRegistrationId) != null,
+            var customerVat = Clean(customer.TaxRegistrationId);
+            if (selfSupply)
+            {
+                Require(customerVat == null || string.Equals(customerVat, company.CompanyTaxId.Trim(), StringComparison.OrdinalIgnoreCase),
+                    "A self-supply document cannot name a different taxpayer as the customer.");
+                Require(!delivery && tanker == null && linked.Length == 0 && !invoice.VATPaymentSuspension,
+                    "Self-supply requires a standalone document without VAT payment suspension.");
+                Require(invoice.PaymentType != InvoicePaymentType.Card && invoice.PaymentType != InvoicePaymentType.IRIS,
+                    "Self-supply does not collect a card or IRIS payment.");
+            }
+            Require(retail || selfSupply || customerVat != null,
                 "The customer's VAT number is required for this document.");
             int branch = 0;
             Require(Clean(company.CompanyBranch) == null || int.TryParse(company.CompanyBranch, out branch), "The company branch must be a non-negative integer.");
@@ -110,7 +121,7 @@ namespace Exedron.Invoicing.Core
                     Email = Clean(company.CompanyEmail), Phone = Clean(company.CompanyPhone), Job = Clean(company.CompanyJob),
                     Address = MapAddress(company.CompanyAddress, company.CompanyCity, company.CompanyZipCode)
                 },
-                CounterPart = Clean(customer.TaxRegistrationId) == null ? null : new ProviderTrader
+                CounterPart = selfSupply || customerVat == null ? null : new ProviderTrader
                 {
                     Name = Clean(customer.LastName + " " + customer.FirstName), Country = countryCode,
                     VATNumber = customer.TaxRegistrationId.Trim(), TaxOffice = Clean(customer.TaxRegistrationOffice),
@@ -248,8 +259,8 @@ namespace Exedron.Invoicing.Core
                     detail.IncomeClassification = new IncomeClassification
                     {
                         Amount = net,
-                        ClassificationCategory = "category1_" + (line.SalesItem.SalesItemType + 1).ToString(CultureInfo.InvariantCulture),
-                        ClassificationType = foreignVatExemption
+                        ClassificationCategory = selfSupply ? "category1_6" : "category1_" + (line.SalesItem.SalesItemType + 1).ToString(CultureInfo.InvariantCulture),
+                        ClassificationType = selfSupply ? "E3_595" : foreignVatExemption
                             ? (country.IsEu ? "E3_561_005" : "E3_561_006")
                             : (retail ? "E3_561_003" : "E3_561_001")
                     };
@@ -265,7 +276,7 @@ namespace Exedron.Invoicing.Core
                     model.InvoiceHeader.FuelInvoice = true;
                     detail.FuelCode = fuelCode;
                     // Keep the invoice's saved supply number even if the trader is edited later.
-                    var supplyCode = Clean(invoice.SupplyCode) ?? Clean(customer.StringField1);
+                    var supplyCode = selfSupply ? null : Clean(invoice.SupplyCode) ?? Clean(customer.StringField1);
                     Require(supplyCode == null || model.CounterPart != null,
                         "The customer's VAT number is required to transmit the fuel invoice's electricity supply code.");
                     if (model.CounterPart != null)

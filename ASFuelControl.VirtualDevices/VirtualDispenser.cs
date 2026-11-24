@@ -44,8 +44,36 @@ namespace ASFuelControl.VirtualDevices
         public VirtualFleetDispenser[] FleetDispensers { set; get; }
         
         public bool IsValid { set; get; }
-        public bool HasInvalidSale { set; get; }
-        public List<Guid> InvalidSales { set; get; }
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> reviewSales = new System.Collections.Concurrent.ConcurrentDictionary<Guid, bool>();
+        public bool HasInvalidSale { get { return !reviewSales.IsEmpty; } }
+        public Guid[] InvalidSales { get { return reviewSales.Keys.ToArray(); } }
+        public bool HasMissingReviewMeter()
+        {
+            return reviewSales.Any(pair => pair.Value);
+        }
+        public void RegisterReviewSale(Guid id, bool missingMeter)
+        {
+            reviewSales[id] = missingMeter;
+        }
+
+        public void ResolveReviewSale(Guid id)
+        {
+            bool missingMeter;
+            reviewSales.TryRemove(id, out missingMeter);
+        }
+
+        public Common.DeliveryAuthorizationState DeliveryAuthorization
+        {
+            get
+            {
+                if (HasMissingReviewMeter())
+                    return Common.DeliveryAuthorizationState.MeterUnavailable;
+                var authorization = Controller as Common.IDeliveryAuthorization;
+                if (authorization == null)
+                    return Common.DeliveryAuthorizationState.Available;
+                return authorization.GetDeliveryAuthorizationState(ChannelId, AddressId);
+            }
+        }
         public bool Initialized { set; get; }
         public bool TotalsMisfunction { set; get; }
         public VirtualNozzle ActiveNozzle 
@@ -189,7 +217,6 @@ namespace ASFuelControl.VirtualDevices
         public VirtualDispenser()
         {
             this.nozzles = new VirtualNozzle[] { };
-            this.InvalidSales = new List<Guid>();
 
         }
 

@@ -41,7 +41,7 @@ namespace ASFuelControl.Common
         private Sales.SaleData sale;
         private decimal totalVolume;
         private decimal totalPrice;
-        private decimal lastTotalVolume;
+        internal decimal? LastMeterReading { get; private set; }
         private decimal lastTotalPrice;
         private int nozzleIndex;
         private int untiPriceInt = -1;
@@ -70,13 +70,17 @@ namespace ASFuelControl.Common
             set { this.untiPriceInt = value; }
             get { return this.untiPriceInt; }
         }
+        internal bool HasTotalVolume { get; private set; }
+
         public decimal TotalVolume
         {
             set 
             {
-                if (this.totalVolume == value)
+                if (HasTotalVolume && this.totalVolume == value)
                     return;
-                this.LastTotalVolume = this.totalVolume;
+                if (HasTotalVolume)
+                    this.LastTotalVolume = this.totalVolume;
+                HasTotalVolume = true;
                 this.totalVolume = value;
             }
             get { return this.totalVolume; }
@@ -96,13 +100,13 @@ namespace ASFuelControl.Common
         {
             set 
             { 
-                this.lastTotalVolume = value;
+                this.LastMeterReading = value;
                 //if (this.ParentFuelPoint != null && this.ParentFuelPoint.ActiveNozzle == this)
                 //{
                 //    this.ParentFuelPoint.DispensedVolume = this.lastTotalVolume;
                 //}
             }
-            get { return this.lastTotalVolume; } 
+            get { return this.LastMeterReading.GetValueOrDefault(); }
         }
         public decimal LastTotalPrice
         {
@@ -122,63 +126,46 @@ namespace ASFuelControl.Common
 
         public bool TotalMisfunction { set; get; }
 
+        private decimal? openingBeforeMeterSamples;
+
+        internal bool TryConfirmMeter(decimal reading, out decimal confirmed)
+        {
+            confirmed = -1;
+            if (reading < 0)
+                return false;
+            TotalVolume = reading;
+            if (Totals.Count == 0)
+                openingBeforeMeterSamples = LastMeterReading;
+            if (Totals.Count == 3)
+                Totals.RemoveAt(0);
+            Totals.Add(reading);
+            confirmed = GetTotalsFromList();
+            if (confirmed < 0)
+            {
+                SetExtendedProperty("TotalIndex", Totals.Count);
+                return false;
+            }
+
+            Totals.Clear();
+            SetExtendedProperty("TotalIndex", 0);
+            TotalVolume = confirmed;
+            LastMeterReading = openingBeforeMeterSamples;
+            return true;
+        }
+
         public bool HasValidTotals()
         {
-            if (this.Totals.Count == 3)
-            {
-                decimal totals1 = this.Totals[0];
-                decimal totals2 = this.Totals[1];
-                decimal totals3 = this.Totals[2];
-                if (totals1 == totals2)
-                    return true;
-                if (totals1 == totals3)
-                    return true;
-                if (totals3 == totals2)
-                    return true;
-                return false;
-            }
-            else if (this.Totals.Count == 2)
-            {
-                decimal totals1 = this.Totals[0];
-                decimal totals2 = this.Totals[1];
-                if (totals1 == totals2)
-                    return true;
-                return false;
-            }
-            return false;
+            return GetTotalsFromList() >= 0;
         }
 
         public decimal GetTotalsFromList()
         {
-            if (this.Totals.Count == 3)
-            {
-                decimal totals1 = this.Totals[0];
-                decimal totals2 = this.Totals[1];
-                decimal totals3 = this.Totals[2];
-                if (totals1 == totals2)
-                    return totals1;
-                if (totals1 == totals3)
-                    return totals1;
-                if (totals3 == totals2)
-                    return totals3;
-                return totals3;
-            }
-            else if(this.Totals.Count == 2)
-            {
-                decimal totals1 = this.Totals[0];
-                decimal totals2 = this.Totals[1];
-                if (totals1 == totals2)
-                    return totals1;
-                return totals2;
-            }
-            string data = "\r\n" + "===================================\r\n";
-            data = string.Format("{1:dd/MM/yyyy HH:mm:ss} - Count:{0}, Index:{2}", this.Totals.Count, DateTime.Now, this.GetTotalsIndex());
-            foreach(decimal total in this.Totals)
-            {
-                data = data + "\r\n" + string.Format("{0:N3}", total);
-            }
-            data = data + "\r\n" + "===================================\r\n";
-            System.IO.File.AppendAllText("TotalsMissed.log", data);
+            if (Totals.Count != 2 && Totals.Count != 3)
+                return -1;
+            if (Totals[0] == Totals[1])
+                return Totals[0];
+            if (Totals.Count == 3 && (Totals[0] == Totals[2] || Totals[1] == Totals[2]))
+                return Totals[2];
             return -1;
         }
 

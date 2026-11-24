@@ -52,7 +52,7 @@ namespace Telerik.OpenAccess// ASFuelControl.Data
                 db.Add(entity);
                 return entity;
             }
-            catch
+            catch (Exception) when (!db.PropagateSaveFailures)
             {
                 return default(T);
             }
@@ -101,7 +101,7 @@ namespace Telerik.OpenAccess// ASFuelControl.Data
                 db.Add(entity);
                 return entity;
             }
-            catch
+            catch (Exception) when (!db.PropagateSaveFailures)
             {
                 return default(T);
             }

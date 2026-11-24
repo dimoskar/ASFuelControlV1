@@ -422,6 +422,8 @@ internal static partial class Program
         });
         Test("audited issue-date reissue may replace a definitively rejected provider identity", () => {
             var source=new WorkflowSource();var id=source.Source.Id;var route=Route("iTimologia");
+            source.Source.Invoice.Series = "";
+            source.Source.Invoice.TransactionDate = source.Source.Invoice.TransactionDate.AddMilliseconds(113);
             source.Snapshot=new InvoiceWorkflowSnapshot { InvoiceId=id,Provider=route,
                 Invoice=source.Source.Prepare(id,route),PrintDestination="unused",PrintFormat="test/v1",
                 PrintContent=Encoding.UTF8.GetBytes("old invoice") };
@@ -438,7 +440,7 @@ internal static partial class Program
                 var snapshot=JsonConvert.DeserializeObject<InvoiceWorkflowSnapshot>(Encoding.UTF8.GetString(original));
                 var old=snapshot.Invoice.Invoice;var oldModel=new InvoiceBuilder(new InvoiceTypeResolver()).Build(snapshot.Invoice);
                 var oldNumber=old.Number;var oldDate=old.PrintedDateTime;
-                old.Number++;old.PrintedDateTime=oldDate.AddDays(1);
+                old.Number++;old.PrintedDateTime=oldDate.AddDays(1).AddMilliseconds(120);
                 snapshot.PrintContent=Encoding.UTF8.GetBytes("new invoice");
                 snapshot.IssueDateReissues=new System.Collections.Generic.List<InvoiceIssueDateReissue> {
                     new InvoiceIssueDateReissue { PreviousNumber=oldNumber,PreviousSeries=old.Series,
@@ -1511,6 +1513,10 @@ internal static partial class Program
     }
     static void IssueDateReissueTests()
     {
+        Test("date reissue uses the linked rejection after an unknown original transmission", LinkedRejectionAllowsDateReissue);
+        Test("date reissue still blocks an unrelated earlier resend authorization", UnlinkedRejectionBlocksDateReissue);
+        Test("confirmed date reissue may switch from iTimologia to Ilyda", LinkedRejectionAllowsReceiverChange);
+        Test("confirmed date reissue replaces Ilyda's rejected invoice number", ConfirmedIlydaDateReissue);
         Test("issue-date reissue consumes the next number and changes the host issue date atomically", () => {
             var type=Guid.NewGuid();var id=Guid.NewGuid();var issueDate=new DateTime(2026,11,6,9,30,0);
             Execute(connection,"INSERT dbo.InvoiceType VALUES('"+type+"',50,'R'); " +
@@ -1572,6 +1578,180 @@ internal static partial class Program
             Check(recognized,
                 "AADE 280 dispatch-date rejection was not recognized");
         });
+    }
+
+    private static void LinkedRejectionAllowsDateReissue()
+    {
+        VerifyDateReissueAfterAuthorizedRetry(true);
+    }
+
+    private static void UnlinkedRejectionBlocksDateReissue()
+    {
+        VerifyDateReissueAfterAuthorizedRetry(false);
+    }
+
+    private static void LinkedRejectionAllowsReceiverChange()
+    {
+        VerifyDateReissueAfterAuthorizedRetry(true, InvoiceProviderCatalog.DirectIlydaKey);
+    }
+
+    private static void VerifyDateReissueAfterAuthorizedRetry(bool linked, string destination = InvoiceProviderCatalog.ITimologiaKey)
+    {
+        var source = new WorkflowSource();
+        var invoiceId = source.Source.Id;
+        var route = Route(InvoiceProviderCatalog.ITimologiaKey);
+        source.Snapshot = new InvoiceWorkflowSnapshot {
+            InvoiceId = invoiceId, Provider = route, Invoice = source.Source.Prepare(invoiceId, route),
+            PrintDestination = "unused", PrintFormat = "test/v1", PrintContent = new byte[] { 1 }
+        };
+        var http = new Http(invoiceId, InvoiceProviderCatalog.ITimologiaKey);
+        http.InvoicePost = LostResponse;
+        http.Lookup = LookupUnavailable;
+        var workflow = Workflow(http, new Printer());
+        var initial = workflow.Process(invoiceId, source, false);
+        Equal("Unknown", initial.FiscalState);
+        var unknown = Latest(invoiceId);
+        var resendStore = new SqlProviderSubmissionResendStore(database);
+        using (var lease = database.EnterInvoice(invoiceId))
+        {
+            resendStore.Authorize(lease, unknown.AttemptId, InvoiceProviderCatalog.ITimologiaKey,
+                "test-operator", "Existing authorization for an indeterminate invoice");
+        }
+
+        http.InvoicePost = RejectOldDate;
+        var failed = workflow.Process(invoiceId, null, false, retryRejected: true);
+        Equal("Rejected", failed.FiscalState);
+        var history = History(invoiceId).ToArray();
+        Equal(2, history.Length);
+        Equal("RetryAuthorized", history[0].State);
+        Equal((Guid?)history[0].AttemptId, history[1].OriginalAttemptId);
+        var dateRejected = ProviderSubmissionService.IsIssueDateMismatchRejection(history[1]);
+        Check(dateRejected, "The linked retry must have a definitive date rejection.");
+        if (!linked)
+        {
+            var query = "UPDATE dbo.FiscalAttempt SET OriginalAttemptId=NULL WHERE AttemptId='" + history[1].AttemptId + "';";
+            Execute(connection, query);
+            history = History(invoiceId);
+        }
+
+        var store = new SqlInvoiceWorkflowStore(database);
+        var replacementRoute = Route(destination);
+        using (var lease = database.EnterInvoice(invoiceId))
+        {
+            var blocker = SqlInvoiceWorkflowStore.FindIssueDateReissueBlocker(invoiceId, history, false);
+            var original = store.Load(lease);
+            if (!linked)
+            {
+                Equal(history[0].AttemptId, blocker.AttemptId);
+                Throws(ReplaceBlockedWorkflow);
+                return;
+            }
+
+            Equal(null, blocker);
+            string savedJson = Encoding.UTF8.GetString(original);
+            var snapshot = JsonConvert.DeserializeObject<InvoiceWorkflowSnapshot>(savedJson);
+            var invoice = snapshot.Invoice.Invoice;
+            var change = new InvoiceIssueDateReissue {
+                RejectedSubmissionAttemptId = history[1].AttemptId,
+                PreviousProvider = route, Provider = replacementRoute,
+                PreviousNumber = invoice.Number, PreviousSeries = invoice.Series,
+                PreviousIssueDate = invoice.PrintedDateTime, Number = invoice.Number + 1,
+                Series = invoice.Series, IssueDate = invoice.PrintedDateTime.AddDays(1),
+                InvoiceType = "1.1", ChangedBy = "test-operator", ChangedUtc = DateTime.UtcNow
+            };
+            invoice.Number = change.Number;
+            invoice.PrintedDateTime = change.IssueDate;
+            snapshot.Provider = replacementRoute;
+            if (destination != route.ProviderKey)
+            {
+                var unauthorizedTransport = new Http(invoiceId, destination);
+                var submissionService = Service(unauthorizedTransport);
+                Throws(SendWithoutConfirmation);
+                Equal(0, unauthorizedTransport.Posts);
+
+                void SendWithoutConfirmation()
+                {
+                    submissionService.Send(invoiceId, replacementRoute, snapshot, retryRejected: true);
+                }
+            }
+            snapshot.IssueDateReissues = new System.Collections.Generic.List<InvoiceIssueDateReissue> { change };
+            string replacementJson = JsonConvert.SerializeObject(snapshot);
+            byte[] replacement = Encoding.UTF8.GetBytes(replacementJson);
+            store.ReplaceAfterIssueDateReissue(lease, original, replacement);
+
+            void ReplaceBlockedWorkflow()
+            {
+                store.ReplaceAfterIssueDateReissue(lease, original, original);
+            }
+        }
+
+        var replacementHttp = new Http(invoiceId, destination);
+        var replacementWorkflow = Workflow(replacementHttp, new Printer());
+        var accepted = replacementWorkflow.ProcessIssueDateReissue(invoiceId, null, false);
+        Check(accepted.Accepted, "The date-corrected submission was not accepted.");
+        Equal(2, http.Posts);
+        Equal(1, replacementHttp.Posts);
+        Equal("RetryAuthorized", History(invoiceId).First().State);
+
+        HttpResponseMessage LostResponse(string payload)
+        {
+            throw new HttpRequestException("synthetic timeout");
+        }
+        HttpResponseMessage LookupUnavailable()
+        {
+            return Reply("{}", 503);
+        }
+        HttpResponseMessage RejectOldDate(string payload)
+        {
+            return Reply("{\"message\":\"IssueDate must be equal with current date\"}", 452);
+        }
+    }
+
+    private static void ConfirmedIlydaDateReissue()
+    {
+        var source = new WorkflowSource();
+        var invoiceId = source.Source.Id;
+        var route = Route(InvoiceProviderCatalog.DirectIlydaKey);
+        source.Snapshot = new InvoiceWorkflowSnapshot {
+            InvoiceId = invoiceId, Provider = route, Invoice = source.Source.Prepare(invoiceId, route),
+            PrintDestination = "unused", PrintFormat = "test/v1", PrintContent = new byte[] { 1 }
+        };
+        var http = new Http(invoiceId, InvoiceProviderCatalog.DirectIlydaKey) { InvoicePost = RejectOldDate };
+        var workflow = Workflow(http, new Printer());
+        var rejected = workflow.Process(invoiceId, source, false);
+        Equal("Rejected", rejected.FiscalState);
+        var attempt = Latest(invoiceId);
+        var store = new SqlInvoiceWorkflowStore(database);
+        using (var lease = database.EnterInvoice(invoiceId))
+        {
+            var original = store.Load(lease);
+            var originalJson = Encoding.UTF8.GetString(original);
+            var snapshot = JsonConvert.DeserializeObject<InvoiceWorkflowSnapshot>(originalJson);
+            var invoice = snapshot.Invoice.Invoice;
+            var change = new InvoiceIssueDateReissue {
+                RejectedSubmissionAttemptId = attempt.AttemptId, PreviousProvider = route, Provider = route,
+                PreviousNumber = invoice.Number, PreviousSeries = invoice.Series,
+                PreviousIssueDate = invoice.PrintedDateTime, Number = invoice.Number + 1,
+                Series = invoice.Series, IssueDate = invoice.PrintedDateTime.AddDays(1),
+                InvoiceType = "1.1", ChangedBy = "test-operator", ChangedUtc = DateTime.UtcNow
+            };
+            invoice.Number = change.Number;
+            invoice.PrintedDateTime = change.IssueDate;
+            snapshot.IssueDateReissues = new List<InvoiceIssueDateReissue> { change };
+            var replacementJson = JsonConvert.SerializeObject(snapshot);
+            var replacement = Encoding.UTF8.GetBytes(replacementJson);
+            store.ReplaceAfterIssueDateReissue(lease, original, replacement);
+        }
+
+        http.InvoicePost = null;
+        var accepted = workflow.ProcessIssueDateReissue(invoiceId, null, false);
+        Check(accepted.Accepted, "Ilyda did not accept the confirmed replacement fiscal identity.");
+        Equal(2, http.Posts);
+
+        HttpResponseMessage RejectOldDate(string payload)
+        {
+            return Reply("{\"invoiceMarking\":null,\"errors\":[{\"code\":\"ER-30\",\"fatal\":true,\"message\":\"invoiceIssueDate must be current date\"}]}", 422);
+        }
     }
     static void PaymentMethodChangeTests()
     {

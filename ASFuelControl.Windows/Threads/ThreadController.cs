@@ -61,6 +61,7 @@ namespace ASFuelControl.Windows.Threads
         private bool databaseUpdateVerified;
         private readonly object salePersistenceSync = new object();
         private readonly object tankFillingPersistenceSync = new object();
+        private readonly ConcurrentDictionary<Guid, bool> memoryFailuresRecorded = new ConcurrentDictionary<Guid, bool>();
         
 
         #endregion
@@ -714,6 +715,8 @@ namespace ASFuelControl.Windows.Threads
                 Common.Sales.TankFillingOperation persistedOperation = this.tankFillingOperationStore.GetByTank(tank.TankId);
                 if (persistedOperation != null)
                 {
+                    if (persistedOperation.RequiresManualMemoryRetry)
+                        this.memoryFailuresRecorded.TryAdd(persistedOperation.OperationId, true);
                     this.controllerThread.RestoreTankFillingOperation(persistedOperation);
                 }
                 else if (vtank.TankStatus == Common.Enumerators.TankStatusEnum.Filling || vtank.TankStatus == Common.Enumerators.TankStatusEnum.FuelExtraction || vtank.TankStatus == Common.Enumerators.TankStatusEnum.Waiting ||
@@ -777,13 +780,19 @@ namespace ASFuelControl.Windows.Threads
                     vNozzle.TotalVolumeCounter = nozzle.TotalCounter;
                     vNozzle.LastVolumeCounter = nozzle.LastValidTotalizer;
                     vNozzle.SerialNumber = nozzle.SerialNumber;
-                    var q1 = this.database.SalesTransactions.Where(s => s.NozzleId == nozzle.NozzleId && s.InvalidSale.HasValue && s.InvalidSale.Value && s.TransactionTimeStamp.Date == DateTime.Today);
-                    int invalidSales = q1.Count();
-                    if (invalidSales > 0)
+                    var unresolved = this.database.SalesTransactions.Where(s => s.NozzleId == nozzle.NozzleId && s.InvalidSale == true);
+                    if (!(vDisp.Controller is Common.IPendingDeliveryRecovery))
+                        unresolved = unresolved.Where(s => s.TransactionTimeStamp.Date == DateTime.Today);
+                    var reviewSales = unresolved.Select(s => new { s.SalesTransactionId, s.TotalizerEnd }).ToArray();
+                    foreach (var review in reviewSales)
                     {
-                        vDisp.HasInvalidSale = true;
-                        Guid[] invSales = this.database.SalesTransactions.Where(s => s.NozzleId == nozzle.NozzleId && s.InvalidSale.HasValue && s.InvalidSale.Value && s.TransactionTimeStamp.Date == DateTime.Today).Select(s => s.SalesTransactionId).ToArray();
-                        vDisp.InvalidSales.AddRange(invSales);
+                        bool missing = review.TotalizerEnd < 0;
+                        if (missing && vDisp.Controller is Common.IDeliveryAuthorization)
+                        {
+                            var store = new PendingDeliveryStore(dispenser.CommunicationControllerId, Properties.Settings.Default.DBConnection);
+                            missing = !store.RestoreMissingReviewMeter(review.SalesTransactionId, vDisp.ChannelId, vDisp.AddressId, nozzle.OrderId);
+                        }
+                        vDisp.RegisterReviewSale(review.SalesTransactionId, missing);
                     }
                 }
                 VirtualDispenser vDispenser = dispensers.Where(d => d.DispenserId == dispenser.DispenserId).FirstOrDefault();
@@ -1116,7 +1125,15 @@ namespace ASFuelControl.Windows.Threads
                     try
                     {
                         controllerInterface = asm.CreateInstance(t.FullName) as ASFuelControl.Common.IController;
+                        if (!(controllerInterface is Common.IPendingDeliveryRecovery) && controller.Dispensers.Any(d => !d.Removed))
+                            controllerInterface = new Common.JournaledDispenserController(controllerInterface);
                         controllerInterface.CommunicationPort = controller.CommunicationPort;
+                        var recovery = controllerInterface as Common.IPendingDeliveryRecovery;
+                        if (recovery != null)
+                        {
+                            var store = new PendingDeliveryStore(controller.CommunicationControllerId, Properties.Settings.Default.DBConnection);
+                            recovery.ConfigureDeliveryJournal(store);
+                        }
                         controllerInterface.CommunicationType = (ASFuelControl.Common.Enumerators.CommunicationTypeEnum)controller.CommunicationProtocol.Value;
                         //controllerInterface.TotalsRecieved += new EventHandler<Common.TotalsEventArgs>(controllerInterface_TotalsRecieved);
 
@@ -1616,48 +1633,23 @@ namespace ASFuelControl.Windows.Threads
                 return;
             }
             this.tankFillingOperationStore.Save(e.Operation);
+            if (e.Operation.State == Common.Sales.TankFillingOperationState.ReadyToComplete)
+            {
+                bool ignored;
+                this.memoryFailuresRecorded.TryRemove(e.Operation.OperationId, out ignored);
+            }
         }
 
-        private Data.TankFilling GetExistingTankFilling(Data.DatabaseModel operationDatabase, Common.Sales.TankFillingData filling)
-        {
-            if (filling == null)
-            {
-                return null;
-            }
-
-            if (filling.OperationId != Guid.Empty)
-            {
-                Data.TankFilling operationFilling = operationDatabase.TankFillings.Where(tf => tf.TankFillingId == filling.OperationId).FirstOrDefault();
-                if (operationFilling != null)
-                {
-                    return operationFilling;
-                }
-            }
-
-            if (filling.InvoiceLineId == Guid.Empty)
-            {
-                return null;
-            }
-
-            Data.InvoiceLine invoiceLine = operationDatabase.InvoiceLines.Where(i => i.InvoiceLineId == filling.InvoiceLineId).FirstOrDefault();
-            if (invoiceLine == null || !invoiceLine.TankFillingId.HasValue)
-            {
-                return null;
-            }
-
-            return operationDatabase.TankFillings.Where(tf => tf.TankFillingId == invoiceLine.TankFillingId.Value).FirstOrDefault();
-        }
-
-        private void VerifyTankFillingSaved(Guid tankFillingId)
+        private void VerifyTankFillingSaved(Guid tankFillingId, Guid operationId)
         {
             Data.DatabaseModel verifyDb = null;
             try
             {
                 verifyDb = new Data.DatabaseModel(Properties.Settings.Default.DBConnection);
-                Data.TankFilling saved = verifyDb.TankFillings.Where(tf => tf.TankFillingId == tankFillingId).FirstOrDefault();
+                Data.TankFilling saved = verifyDb.TankFillings.SingleOrDefault(tf => tf.TankFillingId == tankFillingId && tf.OperationId == operationId);
                 if (saved == null)
                 {
-                    string message = string.Format("TankFilling {0} was not found after SaveChanges", tankFillingId);
+                    string message = string.Format("TankFilling {0} for operation {1} was not found after SaveChanges", tankFillingId, operationId);
                     throw new Exception(message);
                 }
             }
@@ -1678,13 +1670,13 @@ namespace ASFuelControl.Windows.Threads
                 try
                 {
                     System.Threading.Thread.Sleep(30000);
-                    if (this.controllerThread != null && this.controllerThread.HasPendingFillings)
-                        this.controllerThread.SignalTankFillingAvailable();
                 }
                 finally
                 {
                     System.Threading.Interlocked.Exchange(ref this.tankFillingRetryScheduled, 0);
                 }
+                if (this.controllerThread != null && this.controllerThread.HasPendingFillings)
+                    this.controllerThread.SignalTankFillingAvailable();
             });
         }
 
@@ -1705,7 +1697,9 @@ namespace ASFuelControl.Windows.Threads
         {
             lock (this.tankFillingPersistenceSync)
             {
-                while (this.controllerThread.HasPendingFillings)
+                // An unresolved legacy filling stays durable while other tanks complete.
+                int pendingCount = this.controllerThread.PendingFillingCount;
+                for (int index = 0; index < pendingCount; index++)
                 {
                     Common.Sales.TankFillingData filling = null;
                     if (!this.controllerThread.TryPeekNextFilling(out filling))
@@ -1721,14 +1715,31 @@ namespace ASFuelControl.Windows.Threads
 
                     try
                     {
+                        bool recorded;
+                        if (this.memoryFailuresRecorded.TryGetValue(filling.OperationId, out recorded))
+                        {
+                            this.controllerThread.DeferPendingFilling(filling);
+                            if (!recorded)
+                                this.RecordTankFillingMemoryFailure(filling);
+                            continue;
+                        }
                         this.PersistTankFilling(filling);
+                    }
+                    catch (Exception ex) when (Common.Sales.TankFillingOperation.IsMemoryFailure(ex))
+                    {
+                        if (this.controllerThread.DeferPendingFilling(filling))
+                        {
+                            this.memoryFailuresRecorded.TryAdd(filling.OperationId, false);
+                            this.RecordTankFillingMemoryFailure(filling);
+                        }
                     }
                     catch (Exception ex)
                     {
                         this.LogTankFillingFailure(filling, ex);
-                        this.RecordTankFillingOperationError(filling, ex);
+                        string error = ex.ToString();
+                        this.RecordTankFillingOperationError(filling, error);
+                        this.controllerThread.DeferPendingFilling(filling);
                         this.ScheduleTankFillingRetry();
-                        return;
                     }
                 }
             }
@@ -1747,19 +1758,11 @@ namespace ASFuelControl.Windows.Threads
 
         private void PersistTankFilling(Common.Sales.TankFillingData filling)
         {
-            if (filling.DeliveryStarted.Year < 2000)
-            {
-                filling.DeliveryStarted = DateTime.Now;
-            }
-            if (filling.OperationId == Guid.Empty)
-            {
-                filling.OperationId = filling.InvoiceLineId == Guid.Empty ? Guid.NewGuid() : filling.InvoiceLineId;
-            }
-
             Data.DatabaseModel operationDatabase = null;
             try
             {
                 operationDatabase = new Data.DatabaseModel(Properties.Settings.Default.DBConnection);
+                operationDatabase.PropagateSaveFailures = true;
                 Data.Tank tank = operationDatabase.Tanks.Where(t => t.TankId == filling.TankId).FirstOrDefault();
                 if (tank == null)
                 {
@@ -1774,9 +1777,11 @@ namespace ASFuelControl.Windows.Threads
                     throw new Exception(message);
                 }
 
-                Data.TankFilling tankFilling = this.GetExistingTankFilling(operationDatabase, filling);
+                Data.TankFilling tankFilling = operationDatabase.FindFillingForOperation(filling);
                 if (tankFilling == null)
                 {
+                    if (filling.DeliveryStarted.Year < 2000)
+                        filling.DeliveryStarted = DateTime.Now;
                     if (filling.InvoiceLineId != Guid.Empty)
                     {
                         bool invoiceLineExists = operationDatabase.InvoiceLines.Where(line => line.InvoiceLineId == filling.InvoiceLineId).Any();
@@ -1788,20 +1793,20 @@ namespace ASFuelControl.Windows.Threads
                     if (filling.InvoiceTypeId != Guid.Empty && filling.InvoiceLineId == Guid.Empty)
                     {
                         filling.InvoiceLineId = tank.CreateFillingInvoice(filling);
+                        if (filling.InvoiceLineId == Guid.Empty)
+                            throw new InvalidOperationException("The invoice line for this filling could not be created.");
                         this.UpdateOperationInvoiceLine(filling);
                     }
 
                     tankFilling = tank.CreateTankFilling(filling.InvoiceLineId, filling.StartValues, filling.EndValues, filling.DeliveryStarted);
-                    tankFilling.TankFillingId = filling.OperationId;
-                    foreach (Data.InvoiceLine invoiceLine in tankFilling.InvoiceLines)
-                    {
-                        invoiceLine.TankFillingId = filling.OperationId;
-                    }
-                    operationDatabase.Add(tankFilling);
-                    operationDatabase.SaveChanges();
-                    this.VerifyTankFillingSaved(filling.OperationId);
                 }
-
+                if (!tankFilling.OperationId.HasValue)
+                {
+                    tankFilling.OperationId = filling.OperationId;
+                    operationDatabase.SaveChanges();
+                }
+                this.VerifyTankFillingSaved(tankFilling.TankFillingId, filling.OperationId);
+                decimal[] latestValues = tank.GetLastValidValues();
                 this.tankFillingOperationStore.Delete(filling.OperationId);
                 if (!this.controllerThread.AcknowledgeNextFilling(filling))
                 {
@@ -1810,12 +1815,9 @@ namespace ASFuelControl.Windows.Threads
                 }
 
                 this.controllerThread.AdoptPersistedTankFillingOperation(filling.TankId, filling.OperationId);
-                virtualTank.FillingOperationId = Guid.Empty;
-                virtualTank.FillingOperationRecoveryPending = false;
-                virtualTank.FillingOperationHasError = false;
-                virtualTank.LastFuelHeight = tank.GetLastValidLevel();
-                virtualTank.LastTemperature = tank.GetLastValidTemperatur();
-                virtualTank.LastWaterHeight = tank.GetLastValidWaterLevel();
+                virtualTank.LastFuelHeight = latestValues[0];
+                virtualTank.LastWaterHeight = latestValues[1];
+                virtualTank.LastTemperature = latestValues[2];
                 this.RaiseTankFillingAvailable(tank, tankFilling);
             }
             finally
@@ -1838,22 +1840,44 @@ namespace ASFuelControl.Windows.Threads
             this.tankFillingOperationStore.Save(operation);
         }
 
-        private void RecordTankFillingOperationError(Common.Sales.TankFillingData filling, Exception ex)
+        private void RecordTankFillingMemoryFailure(Common.Sales.TankFillingData filling)
+        {
+            bool recorded = this.RecordTankFillingOperationError(filling, Common.Sales.TankFillingOperation.MemoryFailureMessage);
+            if (recorded)
+                this.memoryFailuresRecorded.TryUpdate(filling.OperationId, true, false);
+            else
+                this.ScheduleTankFillingRetry();
+        }
+
+        private bool RecordTankFillingOperationError(Common.Sales.TankFillingData filling, string error)
         {
             if (filling == null || filling.OperationId == Guid.Empty)
             {
-                return;
+                return false;
             }
             try
             {
-                string error = ex.ToString();
                 this.tankFillingOperationStore.RecordError(filling.OperationId, error);
                 Common.Sales.TankFillingOperation operation = this.tankFillingOperationStore.GetByTank(filling.TankId);
+                // Legacy file-only deliveries also need a durable target for the Finish button.
+                if (operation == null && error == Common.Sales.TankFillingOperation.MemoryFailureMessage)
+                {
+                    operation = new Common.Sales.TankFillingOperation
+                    {
+                        OperationId = filling.OperationId, TankId = filling.TankId, Mode = filling.Mode,
+                        InvoiceLineId = filling.InvoiceLineId, InvoiceTypeId = filling.InvoiceTypeId,
+                        FuelTypeId = filling.FuelTypeId, VehicleId = filling.VehicelId,
+                        Started = filling.StartValues == null ? DateTime.MinValue : filling.StartValues.LastMeasureTime,
+                        DeliveryStarted = filling.DeliveryStarted, StartValues = filling.StartValues, EndValues = filling.EndValues,
+                        State = Common.Sales.TankFillingOperationState.NeedsOperatorAction, LastError = error
+                    };
+                    this.tankFillingOperationStore.Save(operation);
+                }
                 if (operation == null || operation.OperationId != filling.OperationId)
                 {
-                    return;
+                    return false;
                 }
-                System.Threading.ThreadPool.QueueUserWorkItem(this.RestoreTankFillingForManualCompletion, operation);
+                return System.Threading.ThreadPool.QueueUserWorkItem(this.RestoreTankFillingForManualCompletion, operation);
             }
             catch (Exception recordException)
             {
@@ -1864,6 +1888,7 @@ namespace ASFuelControl.Windows.Threads
                 catch
                 {
                 }
+                return false;
             }
         }
 
@@ -1975,13 +2000,23 @@ namespace ASFuelControl.Windows.Threads
                     s.NozzleId == sale.NozzleId &&
                     s.TotalizerStart == sale.TotalizerStart &&
                     s.TotalizerEnd == sale.TotalizerEnd);
-                Data.SalesTransaction existingSale = sale.InvalidSale
+                Data.SalesTransaction existingSale;
+                if (sale.DeliveryId.HasValue)
+                {
+                    Guid deliveryId = sale.DeliveryId.Value;
+                    existingSale = this.database.SalesTransactions.FirstOrDefault(s => s.SalesTransactionId == deliveryId);
+                }
+                else
+                {
+                    existingSale = sale.InvalidSale
                     ? matchingSales.Where(s => s.InvalidSale == true)
                         .OrderByDescending(s => s.TransactionTimeStamp)
                         .FirstOrDefault()
                     : matchingSales.Where(s => s.InvalidSale == null || s.InvalidSale == false)
                         .OrderByDescending(s => s.TransactionTimeStamp)
                         .FirstOrDefault();
+
+                }
 
                 if (existingSale != null)
                 {
@@ -1993,6 +2028,8 @@ namespace ASFuelControl.Windows.Threads
 
                     if (existingLine != null)
                         e.InvoiceLineId = existingLine.InvoiceLineId;
+                    if (existingSale.InvalidSale == true)
+                        vnz.ParentDispenser.RegisterReviewSale(existingSale.SalesTransactionId, existingSale.TotalizerEnd < 0);
                     persistenceVerified = true;
                     sale.SaleProcessed = true;
                     this.ApplyLiterCheckPersistence(sale, e.InvoiceLineId);
@@ -2029,8 +2066,7 @@ namespace ASFuelControl.Windows.Threads
                     }
 
                     persistenceVerified = true;
-                    nz.ParentDispenser.HasInvalidSale = true;
-                    nz.ParentDispenser.InvalidSales.Add(saleTransId);
+                    nz.ParentDispenser.RegisterReviewSale(saleTransId, !sale.HasClosingMeter);
                     sale.SaleProcessed = true;
                     return;
                 }

@@ -213,25 +213,43 @@ namespace ASFuelControl.Tank
 
         public void ValidateTransitions()
         {
+            ValidateTransitions(null);
+        }
+
+        private bool ValidateTransitions(Guid? manualOperationId)
+        {
+            Common.Sales.TankFillingData completed = null;
             lock (this)
             {
+                if (manualOperationId.HasValue && (!this.Process.IsInitialized || !IsCompletionRequested(manualOperationId.Value)))
+                    return false;
                 if (!this.SynchronizePendingOperation())
                 {
-                    return;
+                    return true;
                 }
                 this.RecoverWaitingState();
                 foreach (StateTransition transition in this.Process.Transitions)
                 {
                     if (transition.SourceState != this.Process.CurrentState)
                         continue;
+                    // Validation raises StateChanged synchronously and clears CurrentFillingData.
+                    var finishing = transition.SourceState == this.waitingState && transition.TargetState == this.idleState ? this.CurrentFillingData : null;
                     if (!transition.ValidateTransition())
                         continue;
+                    completed = finishing;
                     this.Process.PreviousState = transition.SourceState;
                     this.Process.CurrentState = transition.TargetState;
                     break;
                 }
                 this.Tank.HasChanges = false;
             }
+            // The subscriber drains a shared queue and can acquire another tank's lock.
+            if (completed != null && this.FillingCompleted != null)
+            {
+                var args = new TankFillingEventArgs(completed);
+                this.FillingCompleted(this, args);
+            }
+            return true;
         }
 
         #region private methods
@@ -328,6 +346,9 @@ namespace ASFuelControl.Tank
 
             lock (this)
             {
+                string error = operation.LastError ?? string.Empty;
+                int firstLineEnd = error.IndexOfAny(new[] { '\r', '\n' });
+                this.Tank.FillingOperationErrorSummary = firstLineEnd < 0 ? error : error.Substring(0, firstLineEnd);
                 bool operationAlreadyAttached = this.CurrentFillingData != null && this.CurrentFillingData.OperationId == operation.OperationId && this.Tank.FillingOperationRecoveryPending && this.Process.CurrentState == this.waitingState && operation.State == Common.Sales.TankFillingOperationState.NeedsOperatorAction;
                 if (operationAlreadyAttached)
                 {
@@ -395,10 +416,16 @@ namespace ASFuelControl.Tank
         {
             lock (this)
             {
-                if (this.CurrentFillingData == null || this.CurrentFillingData.OperationId != operationId)
+                if (this.Tank.FillingOperationId != operationId || (this.CurrentFillingData != null && this.CurrentFillingData.OperationId != operationId))
                 {
                     return;
                 }
+                this.Tank.FillingOperationId = Guid.Empty;
+                this.Tank.FillingOperationRecoveryPending = false;
+                this.Tank.FillingOperationHasError = false;
+                this.Tank.FillingOperationErrorSummary = string.Empty;
+                if (this.CurrentFillingData == null)
+                    return;
                 if (this.waitingTimer != null)
                 {
                     this.waitingTimer.Dispose();
@@ -408,9 +435,6 @@ namespace ASFuelControl.Tank
                 this.Process.CurrentState = this.idleState;
                 this.CurrentFillingData = null;
                 this.Tank.TankStatus = Common.Enumerators.TankStatusEnum.Idle;
-                this.Tank.FillingOperationId = Guid.Empty;
-                this.Tank.FillingOperationRecoveryPending = false;
-                this.Tank.FillingOperationHasError = false;
                 this.Tank.ManualCompletionRequested = false;
                 this.Tank.FillingFinished = false;
                 this.Tank.ExtractionFinished = false;
@@ -1081,7 +1105,6 @@ namespace ASFuelControl.Tank
                                 {
                                     this.CurrentFillingData.EndValues = this.CreateTankValuesSnapshot(this.Tank.CurrentFuelLevel);
                                 }
-                                this.FillingCompleted(this, new TankFillingEventArgs(this.CurrentFillingData));
                             }
                             this.CurrentFillingData = null;
                             this.Tank.InvoiceTypeId = Guid.Empty;
@@ -1265,7 +1288,64 @@ namespace ASFuelControl.Tank
 
         void Tank_PropertyChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
         {
-            
+            if (e == null || e.PropertyName != "ManualCompletionRequested")
+            {
+                return;
+            }
+            Guid operationId = this.Tank.FillingOperationId;
+            if (!this.Tank.ManualCompletionRequested || operationId == Guid.Empty || (!this.Tank.FillingOperationRecoveryPending && !this.Tank.FillingOperationHasError))
+            {
+                return;
+            }
+
+            System.Threading.WaitCallback callback = new System.Threading.WaitCallback(this.CompleteRecoveredOperation);
+            System.Threading.ThreadPool.QueueUserWorkItem(callback, operationId);
+        }
+
+        private void CompleteRecoveredOperation(object state)
+        {
+            const int maximumValidationAttempts = 3;
+            Guid operationId = (Guid)state;
+            try
+            {
+                for (int attempt = 0; attempt < maximumValidationAttempts; attempt++)
+                {
+                    if (!ValidateTransitions(operationId))
+                        return;
+                }
+
+                lock (this)
+                {
+                    if (!IsCompletionRequested(operationId))
+                        return;
+                    this.Tank.ManualCompletionRequested = false;
+                    string message = "Manual tank filling recovery did not complete after the bounded validation attempts.";
+                    InvalidOperationException exception = new InvalidOperationException(message);
+                    this.LogOperationFailure(message, exception);
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (this)
+                {
+                    if (IsCompletionRequested(operationId))
+                        this.Tank.ManualCompletionRequested = false;
+                }
+                this.LogOperationFailure("Manual tank filling recovery failed.", ex);
+            }
+        }
+
+        private bool IsCompletionRequested(Guid operationId)
+        {
+            if (!this.Tank.ManualCompletionRequested || this.CurrentFillingData == null || this.CurrentFillingData.OperationId != operationId)
+            {
+                return false;
+            }
+            if (this.Tank.FillingOperationId != operationId)
+            {
+                return false;
+            }
+            return this.Tank.FillingOperationRecoveryPending || this.Tank.FillingOperationHasError;
         }
 
         #endregion

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using ASFuelControl.Common.Sales;
 using ASFuelControl.Tank;
 using ASFuelControl.VirtualDevices;
@@ -7,10 +8,10 @@ using ASFuelControl.VirtualDevices;
 internal static class Program
 {
     private static readonly List<TankFillingOperation> SavedOperations = new List<TankFillingOperation>();
-    private static TankFillingData completedFilling;
+    private static volatile TankFillingData completedFilling;
     private static bool failNextOperationSave;
 
-    private static int Main()
+    private static int Main(string[] args)
     {
         try
         {
@@ -18,6 +19,9 @@ internal static class Program
             VerifyDurableLifecycle();
             VerifyRestartRecovery();
             VerifyErrorRecoveryWithoutRestart();
+            VerifyConcurrentCompletions();
+            if (Array.IndexOf(args, "--database") >= 0)
+                RecoveryDatabaseTests.Run();
             Console.WriteLine("Tank filling workflow tests passed.");
             return 0;
         }
@@ -116,8 +120,7 @@ internal static class Program
         Assert(tank.LastFuelHeight == 80, "The persisted start level was not restored as the comparison baseline.");
 
         tank.ManualCompletionRequested = true;
-        workflow.ValidateTransitions();
-        workflow.ValidateTransitions();
+        WaitForCompletedFilling();
         Assert(completedFilling != null, "The restored operation could not be completed manually.");
         Assert(completedFilling.OperationId == operationId, "Recovery did not preserve the stable operation id.");
     }
@@ -139,7 +142,12 @@ internal static class Program
         operation.StartValues.FuelHeight = 100;
         operation.EndValues = new ASFuelControl.Common.TankValues();
         operation.EndValues.FuelHeight = 120;
-        operation.LastError = "Simulated final persistence timeout.";
+        var exhausted = new OutOfMemoryException();
+        var wrapped = new System.Reflection.TargetInvocationException(exhausted);
+        bool memoryFailure = TankFillingOperation.IsMemoryFailure(wrapped);
+        Assert(memoryFailure, "A wrapped allocation failure was not recognized.");
+        operation.LastError = TankFillingOperation.MemoryFailureMessage;
+        Assert(operation.RequiresManualMemoryRetry, "A stored allocation failure did not pause automatic completion.");
 
         VirtualTank tank = CreateTank();
         tank.TankId = tankId;
@@ -153,13 +161,17 @@ internal static class Program
         Assert(tank.TankStatus == ASFuelControl.Common.Enumerators.TankStatusEnum.Waiting, "The errored operation was not restored to a closable state.");
         Assert(!tank.ManualCompletionRequested, "The errored operation completed without an explicit operator action.");
 
-        tank.ManualCompletionRequested = true;
         workflow.RestoreOperation(operation);
-        Assert(tank.ManualCompletionRequested, "A repeated error notification discarded the operator's completion request.");
-        workflow.ValidateTransitions();
+        Assert(!tank.ManualCompletionRequested, "A repeated error notification requested completion without an operator action.");
+        tank.FillingOperationRecoveryPending = false;
+        Assert(tank.FillingOperationHasError, "The simulated recovery flag divergence removed the operator-visible error state.");
+        tank.ManualCompletionRequested = true;
+        WaitForCompletedFilling();
         Assert(completedFilling != null, "The errored operation could not be completed without restarting.");
         Assert(completedFilling.OperationId == operationId, "Manual error recovery changed the stable operation id.");
         Assert(completedFilling.EndValues.FuelHeight == 120, "Manual error recovery did not preserve the stored end snapshot.");
+        TankFillingOperation ready = LastOperation();
+        Assert(ready.State == TankFillingOperationState.ReadyToComplete && !ready.RequiresManualMemoryRetry, "Manual recovery did not rearm the delivery.");
     }
 
     private static VirtualTank CreateTank()
@@ -184,6 +196,49 @@ internal static class Program
         return tank;
     }
 
+    private static void VerifyConcurrentCompletions()
+    {
+        var firstTank = CreateTank();
+        var secondTank = CreateTank();
+        var first = CreateWorkflow(firstTank);
+        var second = CreateWorkflow(secondTank);
+        using (var reachedPersistence = new Barrier(2))
+        using (var finished = new CountdownEvent(2))
+        {
+            int failed = 0;
+            void Persist(object sender, TankFillingEventArgs args)
+            {
+                var other = sender == first ? second : first;
+                bool holdsWorkflow = Monitor.IsEntered(sender);
+                bool bothArrived = reachedPersistence.SignalAndWait(5000);
+                bool acquired = Monitor.TryEnter(other, 1000);
+                if (acquired)
+                    Monitor.Exit(other);
+                if (holdsWorkflow || !bothArrived || !acquired)
+                    Interlocked.Increment(ref failed);
+                finished.Signal();
+            }
+            void RequestCompletion(TankWorkFlow workflow)
+            {
+                workflow.FillingCompleted += Persist;
+                var operation = new TankFillingOperation
+                {
+                    OperationId = Guid.NewGuid(), TankId = workflow.Tank.TankId,
+                    State = TankFillingOperationState.NeedsOperatorAction,
+                    Mode = TankFillingData.DataModeEnum.Filling,
+                    StartValues = new ASFuelControl.Common.TankValues { FuelHeight = 100 },
+                    EndValues = new ASFuelControl.Common.TankValues { FuelHeight = 120 }
+                };
+                workflow.RestoreOperation(operation);
+                workflow.Tank.ManualCompletionRequested = true;
+            }
+            RequestCompletion(first);
+            RequestCompletion(second);
+            bool bothFinished = finished.Wait(10000);
+            Assert(bothFinished && failed == 0, "Concurrent completions retained a workflow lock during persistence.");
+        }
+    }
+
     private static TankWorkFlow CreateWorkflow(VirtualTank tank)
     {
         TankWorkFlow workflow = new TankWorkFlow(tank);
@@ -202,7 +257,8 @@ internal static class Program
         }
         if (e.ChangeType == TankFillingOperationChangeType.Save)
         {
-            SavedOperations.Add(e.Operation);
+            lock (SavedOperations)
+                SavedOperations.Add(e.Operation);
         }
     }
 
@@ -214,6 +270,15 @@ internal static class Program
     private static TankFillingOperation LastOperation()
     {
         return SavedOperations[SavedOperations.Count - 1];
+    }
+
+    private static void WaitForCompletedFilling()
+    {
+        DateTime timeoutUtc = DateTime.UtcNow.AddSeconds(5);
+        while (completedFilling == null && DateTime.UtcNow < timeoutUtc)
+        {
+            System.Threading.Thread.Sleep(10);
+        }
     }
 
     private static void Assert(bool condition, string message)

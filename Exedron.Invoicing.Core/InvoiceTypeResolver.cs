@@ -81,6 +81,13 @@ namespace Exedron.Invoicing.Core
                 throw new ProviderInvoiceValidationException(
                     "Τα στοιχεία συσχέτισης του πιστωτικού παραστατικού δεν είναι έγκυρα.");
 
+            if (kind == MyDataDocumentKind.SelfSupply)
+            {
+                if (mode != InvoiceMode.Normal || !string.Equals(countryCode, "GR", StringComparison.OrdinalIgnoreCase))
+                    throw new ProviderInvoiceValidationException("Self-supply requires an original domestic document.");
+                return "6.1";
+            }
+
             if (mode == InvoiceMode.Credit || mode == InvoiceMode.Cancel)
             {
                 if (kind == MyDataDocumentKind.Delivery || kind == MyDataDocumentKind.ConsolidatedDelivery || kind == MyDataDocumentKind.CorrelatedQuantityReceipt)

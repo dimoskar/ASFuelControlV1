@@ -44,6 +44,9 @@
   <ItemGroup>
     <Compile Include="Controller.cs" />
     <Compile Include="NuovoPignoneProtocol.cs" />
+    <Compile Include="..\ASFuelControl.NuovoPignone\VolumeTotalizerReply.cs">
+      <Link>VolumeTotalizerReply.cs</Link>
+    </Compile>
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>

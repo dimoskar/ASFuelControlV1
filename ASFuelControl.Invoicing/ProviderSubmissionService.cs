@@ -175,6 +175,7 @@ namespace ASFuelControl.Invoicing
                     factory.CreatePayloadMapper(route.ProviderKey);
                 string currentPayload = payloadMapper.Serialize(model, invoiceId);
                 string routingContext = Context(route, model);
+                Guid? supersededDateRejection = null;
                 if (previous != null)
                 {
                     var previousContext = ReadContext(previous);
@@ -187,11 +188,21 @@ namespace ASFuelControl.Invoicing
                         previousContext["Route"], currentContext["Route"]);
                     bool sameIdentity = JToken.DeepEquals(
                         previousContext["Identity"], currentContext["Identity"]);
-                    bool auditedDateReissue = IsAuditedIssueDateReissue(workflow,
-                        previousContext, currentContext);
+                    bool rejectedForDate = IsIssueDateMismatchRejection(previous);
+                    bool auditedDateReissue = rejectedForDate && IsAuditedIssueDateReissue(workflow,
+                        previous.AttemptId, previousContext, currentContext, signs.Count != 0);
+                    if (rejectedForDate && (!sameRoute || !sameIdentity) && !auditedDateReissue)
+                        throw new InvoiceContinuationBlockedException("A date-rejected invoice requires a confirmed reissue for a new identity or destination.");
+                    if (auditedDateReissue)
+                    {
+                        var submissions = history.Load(lease, FiscalJournalFamily.Submission).ToArray();
+                        var blocker = SqlInvoiceWorkflowStore.FindIssueDateReissueBlocker(invoiceId, submissions, false);
+                        Require(blocker == null, "An unresolved provider attempt still blocks the date reissue.");
+                        supersededDateRejection = previous.AttemptId;
+                    }
                     bool auditedForeignParty = IsAuditedForeignPartyCorrection(workflow,
                         previous, previousContext, currentContext, model);
-                    bool routeAllowed = sameRoute || authorizedResend;
+                    bool routeAllowed = sameRoute || authorizedResend || auditedDateReissue;
                     bool identityChangeAuthorized = auditedDateReissue ||
                         auditedForeignParty;
                     bool identityAllowed = sameIdentity ||
@@ -279,7 +290,7 @@ namespace ASFuelControl.Invoicing
                         }
                     }
                 }
-                using (var provider = Open(route, routingContext, invoiceId))
+                using (var provider = Open(route, routingContext, invoiceId, supersededDateRejection: supersededDateRejection))
                 {
                     var response = provider.SendInvoice(model, invoiceId, null);
                     return Result(Latest(lease), response);
@@ -452,7 +463,8 @@ namespace ASFuelControl.Invoicing
                 MaximumAutomaticUnknownRecoveries;
         }
 
-        internal IInvoiceProvider Open(ProviderRoute route, string routingContext, Guid invoiceId, PaymentRoute paymentRoute = null)
+        internal IInvoiceProvider Open(ProviderRoute route, string routingContext, Guid invoiceId, PaymentRoute paymentRoute = null,
+            Guid? supersededDateRejection = null)
         {
             var secret = credentials.Resolve(route);
             Require(secret != null, "Credentials for the original provider route are unavailable.");
@@ -479,7 +491,7 @@ namespace ASFuelControl.Invoicing
                         ApiKey = secret.ApiKey, UserName = route.Account, Password = secret.Password, Logger = logger,
                         PosTerminalId = paymentRoute?.TerminalId, NspProtocol = paymentRoute?.IlydaProtocol,
                         PosStore = paymentRoute == null ? null : new SqlIlydaPosStore(database),
-                        Store = new SqlIlydaSubmissionStore(database, routingContext), XmlSerializer = new InvoiceXmlSerializer() }, handler);
+                        Store = new SqlIlydaSubmissionStore(database, routingContext, supersededDateRejection), XmlSerializer = new InvoiceXmlSerializer() }, handler);
                 default: throw new InvalidOperationException("Unsupported saved provider route.");
             }
         }
@@ -750,27 +762,56 @@ namespace ASFuelControl.Invoicing
                 string.Equals((string)property.Value,"ER-30",StringComparison.OrdinalIgnoreCase));
             return documentedDateCode || issueDate && currentDate;
         }
-        private static bool IsAuditedIssueDateReissue(InvoiceWorkflowSnapshot workflow,
-            JObject previousContext, JObject currentContext)
+        public static bool HasSameIssuerAndEnvironment(ProviderRoute previous, ProviderRoute current)
+        {
+            return previous != null && current != null && previous.IssuerVat == current.IssuerVat &&
+                previous.IssuerBranch == current.IssuerBranch && previous.TestMode == current.TestMode;
+        }
+
+        private static bool IsAuditedIssueDateReissue(InvoiceWorkflowSnapshot workflow, Guid previousAttemptId,
+            JObject previousContext, JObject currentContext, bool hasSigningHistory)
         {
             var change = workflow?.IssueDateReissues?.LastOrDefault();
             if (change == null || previousContext == null || currentContext == null ||
-                !JToken.DeepEquals(previousContext["Route"],currentContext["Route"]))
+                (change.RejectedSubmissionAttemptId.HasValue && change.RejectedSubmissionAttemptId != previousAttemptId))
                 return false;
+            bool sameRoute = JToken.DeepEquals(previousContext["Route"], currentContext["Route"]);
+            if (!sameRoute)
+            {
+                if (hasSigningHistory || workflow.Signing != null || workflow.Payment != null ||
+                    change.RejectedSubmissionAttemptId != previousAttemptId ||
+                    !HasSameIssuerAndEnvironment(change.PreviousProvider, change.Provider))
+                    return false;
+
+                var previousProvider = JObject.FromObject(change.PreviousProvider);
+                var currentProvider = JObject.FromObject(change.Provider);
+                if (!JToken.DeepEquals(previousProvider, previousContext["Route"]) ||
+                    !JToken.DeepEquals(currentProvider, currentContext["Route"]))
+                    return false;
+            }
             var previous = previousContext["Identity"] as JObject;
             var current = currentContext["Identity"] as JObject;
             if (previous == null || current == null) return false;
-            DateTime previousDate, currentDate;
-            return string.Equals((string)previous["Series"],change.PreviousSeries,StringComparison.Ordinal) &&
+            var previousSeries = string.IsNullOrWhiteSpace(change.PreviousSeries) ? "0" : change.PreviousSeries;
+            var currentSeries = string.IsNullOrWhiteSpace(change.Series) ? "0" : change.Series;
+            return string.Equals((string)previous["Series"],previousSeries,StringComparison.Ordinal) &&
                 string.Equals((string)previous["AA"],change.PreviousNumber.ToString(CultureInfo.InvariantCulture),StringComparison.Ordinal) &&
-                DateTime.TryParse((string)previous["IssueDate"],CultureInfo.InvariantCulture,
-                    DateTimeStyles.RoundtripKind,out previousDate) && previousDate == change.PreviousIssueDate &&
-                string.Equals((string)current["Series"],change.Series,StringComparison.Ordinal) &&
+                MatchesIssueDate(previous["IssueDate"], change.PreviousIssueDate) &&
+                string.Equals((string)current["Series"],currentSeries,StringComparison.Ordinal) &&
                 string.Equals((string)current["AA"],change.Number.ToString(CultureInfo.InvariantCulture),StringComparison.Ordinal) &&
-                DateTime.TryParse((string)current["IssueDate"],CultureInfo.InvariantCulture,
-                    DateTimeStyles.RoundtripKind,out currentDate) && currentDate == change.IssueDate &&
+                MatchesIssueDate(current["IssueDate"], change.IssueDate) &&
                 string.Equals((string)previous["InvoiceType"],change.InvoiceType,StringComparison.Ordinal) &&
                 string.Equals((string)current["InvoiceType"],change.InvoiceType,StringComparison.Ordinal);
+        }
+
+        private static bool MatchesIssueDate(JToken stored, DateTime expected)
+        {
+            if (stored?.Type == JTokenType.Date)
+                return (DateTime)stored == expected;
+
+            DateTime parsed;
+            return stored?.Type == JTokenType.String && DateTime.TryParse((string)stored,
+                CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed) && parsed == expected;
         }
         private static bool IsAuditedForeignPartyCorrection(
             InvoiceWorkflowSnapshot workflow, FiscalAttemptEvidence previousAttempt,

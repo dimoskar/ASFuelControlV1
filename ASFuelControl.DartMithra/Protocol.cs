@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.IO.Ports;
 using ASFuelControl.Common;
+using ASFuelControl.Common.Sales;
 using ASFuelControl.Common.Enumerators;
 using System.IO;
 
@@ -21,7 +22,7 @@ namespace ASFuelControl.DartMithra
         }
 
     }
-    public class DartMithraProtocol : Common.IFuelProtocol
+    public partial class DartMithraProtocol : Common.IFuelProtocol, IDeliveryEvidenceRecovery
     {
         #region Basics
         public event EventHandler<Common.FuelPointValuesArgs> DataChanged;
@@ -140,6 +141,8 @@ namespace ASFuelControl.DartMithra
             {
                 foreach (FuelPoint fp in this.fuelPoints)
                 {
+                    PumpDelivery previous;
+                    deliveries.TryRemove(fp, out previous);
                     BeginInitialization(fp, "startup");
                     fp.QuerySetPrice = true;
                     fp.SetExtendedProperty("LastValidResponse", DateTime.Now.AddSeconds(-10));
@@ -164,86 +167,14 @@ namespace ASFuelControl.DartMithra
                     {
                         foreach (FuelPoint fp in this.fuelPoints.OrderBy(x => x.Address))
                         {
-                            DateTime lastValidResponse = (DateTime)fp.GetExtendedProperty(
-                                "LastValidResponse", DateTime.Now.AddSeconds(-10));
-                            if ((DateTime.Now - lastValidResponse).TotalSeconds > 8 &&
-                                fp.Status != FuelPointStatusEnum.Offline)
+                            try
                             {
-                                LoggerFlow(string.Format(
-                                    "OFFLINE pump={0}, previousStatus={1}, silenceMs={2:0}",
-                                    fp.Address, fp.Status,
-                                    (DateTime.Now - lastValidResponse).TotalMilliseconds));
-                                fp.Status = FuelPointStatusEnum.Offline;
-                                fp.DispenserStatus = FuelPointStatusEnum.Offline;
-                                BeginInitialization(fp, "communication-timeout");
-                                fp.SetExtendedProperty(PumpAuthorizedProperty, false);
-                                fp.SetExtendedProperty(AuthorizationPendingProperty, false);
-                                PublishStatusData(fp, 0, -1);
-                                if (this.DispenserOffline != null)
-                                    this.DispenserOffline(fp, EventArgs.Empty);
+                                ProcessPump(fp);
                             }
-
-                            // Only a validated response can recover an offline pump.
-                            Poll(fp);
-                            if (fp.Status == FuelPointStatusEnum.Offline)
-                                continue;
-                            RepublishInitializedStatusIfDue(fp);
-
-                            if (fp.QueryHalt || fp.QueryStop)
+                            catch (Exception ex)
                             {
-                                LoggerFlow(string.Format(
-                                    "WORKFLOW pump={0}, action={1}", fp.Address,
-                                    fp.QueryHalt ? "Halt" : "Stop"));
-                                StopPump(fp);
-                                continue;
+                                LoggerException("Pump workflow error " + ex);
                             }
-
-                            if (fp.QueryResume)
-                            {
-                                LoggerFlow(string.Format(
-                                    "WORKFLOW pump={0}, action=Resume", fp.Address));
-                                ResumePump(fp);
-                            }
-
-                            if (fp.QueryAuthorize)
-                            {
-                                Nozzle activeNozzle = GetCurrentNozzle(fp);
-                                if (activeNozzle == null)
-                                {
-                                    LoggerFlow(string.Format(
-                                        "AUTHORIZE deferred pump={0}: no active nozzle", fp.Address));
-                                    continue;
-                                }
-
-                                bool preSaleReady = (bool)fp.GetExtendedProperty(
-                                    PreSaleTotalizerReadyProperty, false);
-                                if (activeNozzle != null && !preSaleReady)
-                                {
-                                    LoggerFlow(string.Format(
-                                        "AUTHORIZE deferred pump={0}, nozzle={1}: reading pre-sale totalizer",
-                                        fp.Address, activeNozzle.Index));
-                                    QueueTotals(activeNozzle, "pre-sale");
-                                    GetTotals(activeNozzle);
-                                    continue;
-                                }
-
-                                if (fp.QuerySetPrice)
-                                    SetPrice(fp);
-                                Authorize(fp);
-                                continue;
-                            }
-
-                            // One totalizer request per pass prevents a multi-nozzle pump from
-                            // monopolizing the serial line and delaying status polls for others.
-                            Nozzle totalsNozzle = fp.Nozzles.OrderBy(x => x.Index)
-                                .FirstOrDefault(x => x.QueryTotals);
-                            if (totalsNozzle != null)
-                                GetTotals(totalsNozzle);
-
-                            if (fp.QuerySetPrice && fp.Status != FuelPointStatusEnum.Offline)
-                                SetPrice(fp);
-
-                            Thread.Sleep(25);
                         }
                     }
                     catch (Exception ex)
@@ -260,6 +191,141 @@ namespace ASFuelControl.DartMithra
             {
                 LoggerException("Workflow stopped: " + ex.Message);
             }
+        }
+
+        private void ProcessPump(FuelPoint fp)
+        {
+            if (fp.QueryHalt || fp.QueryStop)
+            {
+                StopPump(fp);
+                return;
+            }
+            bool deliveryReady = LoadDelivery(fp);
+            DateTime lastValidResponse = (DateTime)fp.GetExtendedProperty(
+                "LastValidResponse", DateTime.Now.AddSeconds(-10));
+            if ((DateTime.Now - lastValidResponse).TotalSeconds > 8 &&
+                fp.Status != FuelPointStatusEnum.Offline)
+            {
+                LoggerFlow(string.Format(
+                    "OFFLINE pump={0}, previousStatus={1}, silenceMs={2:0}",
+                    fp.Address, fp.Status,
+                    (DateTime.Now - lastValidResponse).TotalMilliseconds));
+                fp.Status = FuelPointStatusEnum.Offline;
+                fp.DispenserStatus = FuelPointStatusEnum.Offline;
+                BeginInitialization(fp, "communication-timeout");
+                PumpDelivery disconnected = Delivery(fp);
+                disconnected.ReportedPumpStatus = null;
+                disconnected.NozzleWaitingForReset = 0;
+                fp.QueryAuthorize = false;
+                fp.QueryResume = false;
+                fp.SetExtendedProperty(PumpAuthorizedProperty, false);
+                fp.SetExtendedProperty(AuthorizationPendingProperty, false);
+                PublishStatusData(fp, 0, -1);
+                if (this.DispenserOffline != null)
+                    this.DispenserOffline(fp, EventArgs.Empty);
+            }
+
+            // Only a validated response can recover an offline pump.
+            Poll(fp);
+            if (!deliveryReady)
+            {
+                var recovery = Delivery(fp);
+                if (!recovery.RecoveryFramePending && (fp.Status == FuelPointStatusEnum.Idle || fp.Status == FuelPointStatusEnum.Close))
+                    ReadNextInitializationMeter(fp);
+                return;
+            }
+            if (CloseInProgress(fp))
+            {
+                ProcessClosingDelivery(fp);
+                if (fp.Status == FuelPointStatusEnum.GetEndTotals)
+                    ReadNextInitializationMeter(fp);
+                return;
+            }
+            ProcessLiftWaitingForReset(fp);
+            if (fp.Status == FuelPointStatusEnum.Offline)
+                return;
+            RepublishInitializedStatusIfDue(fp);
+
+            PumpDelivery delivery = Delivery(fp);
+            if (fp.QueryResume && delivery.NozzleWaitingForReset == 0)
+            {
+                LoggerFlow(string.Format(
+                    "WORKFLOW pump={0}, action=Resume", fp.Address));
+                ResumePump(fp);
+            }
+
+            if (fp.Status == FuelPointStatusEnum.Ready || fp.Status == FuelPointStatusEnum.Work)
+                fp.QueryAuthorize = false;
+            if (fp.QueryAuthorize && delivery.NozzleWaitingForReset == 0)
+            {
+                Nozzle activeNozzle = fp.ActiveNozzle;
+                if (activeNozzle == null)
+                {
+                    LoggerFlow(string.Format(
+                        "AUTHORIZE deferred pump={0}: no active nozzle", fp.Address));
+                    return;
+                }
+
+                PumpDelivery current = Delivery(fp);
+                bool preSaleReady = current.OpeningSaved && current.Pending != null && current.Pending.Nozzle == activeNozzle.Index;
+                if (!preSaleReady)
+                {
+                    LoggerFlow(string.Format(
+                        "AUTHORIZE deferred pump={0}, nozzle={1}: reading pre-sale totalizer",
+                        fp.Address, activeNozzle.Index));
+                    QueueTotals(activeNozzle, "pre-sale");
+                    GetTotals(activeNozzle);
+                    return;
+                }
+
+                if (fp.QuerySetPrice)
+                    SetPrice(fp);
+                Authorize(fp);
+                return;
+            }
+
+            // One totalizer request per pass prevents a multi-nozzle pump from
+            // monopolizing the serial line and delaying status polls for others.
+            Nozzle totalsNozzle = fp.Nozzles.OrderBy(x => x.Index)
+                .FirstOrDefault(x => x.QueryTotals);
+            if (totalsNozzle != null)
+                GetTotals(totalsNozzle);
+
+            if (fp.QuerySetPrice && fp.Status != FuelPointStatusEnum.Offline)
+                SetPrice(fp);
+
+            Thread.Sleep(25);
+        }
+
+        private void ProcessLiftWaitingForReset(FuelPoint pump)
+        {
+            PumpDelivery state = Delivery(pump);
+            if (state.NozzleWaitingForReset == 0 || state.Pending != null)
+                return;
+
+            if (state.ReportedPumpStatus == 0x01 || state.ReportedPumpStatus == 0x02 || state.ReportedPumpStatus == 0x04)
+            {
+                // A reset permits a new delivery. If the pump is already authorized
+                // or filling, reconcile its actual state without sending a reset.
+                byte[] lift = { 0, 0, 0, state.NozzleWaitingForReset };
+                state.NozzleWaitingForReset = 0;
+                HandleNozzleStatusTransaction(pump, lift);
+                return;
+            }
+
+            if ((state.ReportedPumpStatus != 0x05 && state.ReportedPumpStatus != 0x06) || DateTime.UtcNow < state.NextResetAttempt)
+                return;
+
+            // RESET clears the dispenser's previous sale evidence. Only send it
+            // after recovery/close has released that sale and a nozzle is lifted.
+            state.ReportedPumpStatus = null;
+            state.NextResetAttempt = DateTime.UtcNow.AddSeconds(2);
+            pump.SetExtendedProperty("dtGetStatus_" + pump.Address, DateTime.MinValue);
+            string message = string.Format("RESET before lift pump={0}, nozzle={1}; awaiting pump status", pump.Address, state.NozzleWaitingForReset - 0x10);
+            LoggerFlow(message);
+            byte[] command = Commands.Reset(pump.Address);
+            byte[] response = ExecuteAndReadResponse(command, pump, 75, false);
+            AnalyzeDart(response, pump);
         }
 
         private void Authorize(FuelPoint fp)
@@ -318,8 +384,9 @@ namespace ASFuelControl.DartMithra
             try
             {
                 fp.QueryResume = false;
-                Nozzle activeNozzle = GetCurrentNozzle(fp);
-                if (activeNozzle == null)
+                Nozzle activeNozzle = fp.ActiveNozzle;
+                PumpDelivery state = Delivery(fp);
+                if (activeNozzle == null || !state.OpeningSaved || state.Pending.Nozzle != activeNozzle.Index)
                 {
                     fp.Halted = false;
                     return;
@@ -339,18 +406,6 @@ namespace ASFuelControl.DartMithra
                 fp.QueryResume = false;
                 LoggerException("Resume Error " + ex.Message);
             }
-        }
-
-        private Nozzle GetCurrentNozzle(FuelPoint fp)
-        {
-            if (fp.ActiveNozzleIndex >= 0 && fp.ActiveNozzleIndex < fp.Nozzles.Count())
-                return fp.Nozzles.ElementAt(fp.ActiveNozzleIndex);
-
-            int saleNozzleIndex = (int)fp.GetExtendedProperty(SaleNozzleIndexProperty, -1);
-            if (saleNozzleIndex >= 0 && saleNozzleIndex < fp.Nozzles.Count())
-                return fp.Nozzles.ElementAt(saleNozzleIndex);
-
-            return null;
         }
 
         private void BeginInitialization(FuelPoint fp, string reason)
@@ -496,7 +551,7 @@ namespace ASFuelControl.DartMithra
             }
         }
 
-        private byte[] ExecuteAndReadResponse(byte[] command, FuelPoint fp, int waitMilliseconds,
+        internal virtual byte[] ExecuteAndReadResponse(byte[] command, FuelPoint fp, int waitMilliseconds,
             bool allowRetry = true, bool waitForDataFrame = false)
         {
             if (command == null || fp == null)
@@ -695,33 +750,38 @@ namespace ASFuelControl.DartMithra
         {
             try
             {
-                DateTime dtGetStatus = (DateTime)fp.GetExtendedProperty(
-                    "dtGetStatus_" + fp.Address, DateTime.MinValue);
-                
-                
+                bool deliveryReady = Delivery(fp).Loaded;
+                string statusTimeKey = "dtGetStatus_" + fp.Address;
+                DateTime dtGetStatus = (DateTime)fp.GetExtendedProperty(statusTimeKey, DateTime.MinValue);
+
+                // GetStatus and GetDisplay can both ACK first and supply data on Poll.
+                // Give each request its own poll so display data cannot displace nozzle-down.
                 if ((DateTime.Now - dtGetStatus).TotalSeconds > 2)
                 {
-                    fp.SetExtendedProperty("dtGetStatus_" + fp.Address, DateTime.Now);
-                    byte[] statusResponse = ExecuteAndReadResponse(
-                        Commands.GetStatus(fp.Address), fp, 75);
+                    fp.SetExtendedProperty(statusTimeKey, DateTime.Now);
+                    byte[] statusCommand = Commands.GetStatus(fp.Address);
+                    byte[] statusResponse = ExecuteAndReadResponse(statusCommand, fp, 75);
                     if (statusResponse.Length > 0)
                     {
                         fp.SetExtendedProperty("LastValidResponse", DateTime.Now);
                         AnalyzeDart(statusResponse, fp);
                     }
                 }
-
-                RequestLiveDisplayIfDue(fp);
-
-                byte[] numArray = ExecuteAndReadResponse(
-                    Commands.Poll(fp.Address), fp, 100, true, true);
-                if (numArray.Length > 0)
+                else if (deliveryReady)
                 {
-                    fp.SetExtendedProperty("LastValidResponse", DateTime.Now);
-                    AnalyzeDart(numArray, fp);
+                    RequestLiveDisplayIfDue(fp);
                 }
 
-                TryFinalizePendingDelivery(fp);
+                byte[] pollCommand = Commands.Poll(fp.Address);
+                byte[] pollResponse = ExecuteAndReadResponse(pollCommand, fp, 100, true, true);
+                if (pollResponse.Length > 0)
+                {
+                    fp.SetExtendedProperty("LastValidResponse", DateTime.Now);
+                    AnalyzeDart(pollResponse, fp);
+                }
+
+                if (deliveryReady)
+                    TryFinalizePendingDelivery(fp);
             }
             catch (Exception ex)
             {
@@ -756,7 +816,23 @@ namespace ASFuelControl.DartMithra
                 AnalyzeDart(displayResponse, fp);
         }
 
-        private void GetTotals(Nozzle nz)
+        private void ReadNextInitializationMeter(FuelPoint pump)
+        {
+            bool initializing = (bool)pump.GetExtendedProperty(InitializationPendingProperty, false);
+            if (!initializing)
+                return;
+            foreach (Nozzle nozzle in pump.Nozzles)
+            {
+                bool completed = (bool)nozzle.GetExtendedProperty(InitialTotalReadProperty, false);
+                if (!completed)
+                {
+                    GetTotals(nozzle, true);
+                    return;
+                }
+            }
+        }
+
+        private void GetTotals(Nozzle nz, bool initializationOnly = false)
         {
             try
             {
@@ -777,15 +853,23 @@ namespace ASFuelControl.DartMithra
                 if (!TryExtractVolumeTotalizer(
                     numArray, nz.ParentFuelPoint, nz.Index, out VolumeTotalizer))
                 {
+                    if (initializationOnly && ContainsCompleteDataFrame(numArray, nz.ParentFuelPoint.Address))
+                    {
+                        AnalyzeDart(numArray, nz.ParentFuelPoint);
+                        return;
+                    }
                     byte[] pollResponse = ExecuteAndReadResponse(
                         Commands.Poll(nz.ParentFuelPoint.Address), nz.ParentFuelPoint,
                         200, true, true);
                     numArray = requestResponse.Concat(pollResponse).ToArray();
                 }
 
+                RememberClosingNozzleReports(nz.ParentFuelPoint, numArray);
                 if (!TryExtractVolumeTotalizer(
                     numArray, nz.ParentFuelPoint, nz.Index, out VolumeTotalizer))
                 {
+                    if (initializationOnly)
+                        AnalyzeDart(numArray, nz.ParentFuelPoint);
                     LoggerFlow(string.Format(
                         "TOTALIZER invalid/missing pump={0}, nozzle={1}, response={2}",
                         nz.ParentFuelPoint.Address, nz.Index,
@@ -797,15 +881,48 @@ namespace ASFuelControl.DartMithra
                 }
 
                 FuelPoint fp = nz.ParentFuelPoint;
+                if (initializationOnly)
+                {
+                    // Acknowledge only a standalone meter response. A mixed frame
+                    // may also contain sale evidence that still needs the journal.
+                    var frames = GetCompleteDataFrames(numArray, fp.Address);
+                    if (frames.Count != 1 || frames[0].Length != 14 || frames[0][2] != 0x65 || frames[0][3] != 6)
+                    {
+                        var recovery = Delivery(fp);
+                        recovery.RecoveryFramePending = true;
+                        return;
+                    }
+                    byte[] acknowledgement = Commands.ACK(fp.Address);
+                    byte[] response = ExecuteAndReadResponse(acknowledgement, fp, 25, false);
+                    nz.TotalVolume = VolumeTotalizer;
+                    nz.QueryTotals = false;
+                    CompleteInitializationRead(nz);
+                    AnalyzeDart(response, fp);
+                    return;
+                }
                 int saleNozzleIndex = (int)fp.GetExtendedProperty(SaleNozzleIndexProperty, -1);
                 bool saleStarted = (bool)fp.GetExtendedProperty(SaleStartedProperty, false);
+                PumpDelivery state = Delivery(fp);
+                if (state.CheckingMeter && state.Pending != null && state.Pending.Nozzle == nz.Index)
+                {
+                    byte[] acknowledgement = Commands.ACK(fp.Address);
+                    byte[] response = ExecuteAndReadResponse(acknowledgement, fp, 25, false);
+                    RememberClosingNozzleReports(fp, response);
+                    nz.TotalVolume = VolumeTotalizer;
+                    nz.LastTotalVolume = state.Pending.Opening ?? VolumeTotalizer;
+                    nz.QueryTotals = false;
+                    CompleteInitializationRead(nz);
+                    CheckClosingMeter(fp, VolumeTotalizer);
+                    return;
+                }
                 bool capturePreSale = !saleStarted && fp.ActiveNozzleIndex == nz.Index - 1 &&
                     (fp.Status == FuelPointStatusEnum.Nozzle || fp.Status == FuelPointStatusEnum.Ready) &&
                     !(bool)fp.GetExtendedProperty(PreSaleTotalizerReadyProperty, false);
 
                 if (capturePreSale)
                 {
-                    fp.SetExtendedProperty(PreSaleTotalizerProperty, VolumeTotalizer);
+                    RememberOpening(nz, VolumeTotalizer);
+                    fp.SetExtendedProperty(PreSaleTotalizerProperty, state.Pending.Opening ?? -1M);
                     fp.SetExtendedProperty(PreSaleTotalizerReadyProperty, true);
                     fp.SetExtendedProperty(SaleNozzleIndexProperty, nz.Index - 1);
                     LoggerFlow(string.Format(
@@ -862,19 +979,14 @@ namespace ASFuelControl.DartMithra
                     //return;
                 }
 
+                // While a delivery is open, regular/initial meter queries may update
+                // the counter but must never trigger the legacy sale builder.
+                if (state.Pending != null)
+                    return;
                 if (this.TotalsRecieved != null)
                     this.TotalsRecieved(this, new Common.TotalsEventArgs(
                         fp, nz.Index, nz.TotalVolume, nz.TotalPrice));
 
-                if (saleStarted && saleNozzleIndex == nz.Index - 1 && !nz.QueryTotals)
-                {
-                    fp.SetExtendedProperty(SaleStartedProperty, false);
-                    fp.SetExtendedProperty(PreSaleTotalizerReadyProperty, false);
-                    fp.SetExtendedProperty(SaleNozzleIndexProperty, -1);
-                    LoggerFlow(string.Format(
-                        "TOTALIZER post-sale completed pump={0}, nozzle={1}, start={2}, end={3}",
-                        fp.Address, nz.Index, nz.LastTotalVolume, nz.TotalVolume));
-                }
                 
 
             }
@@ -918,7 +1030,8 @@ namespace ASFuelControl.DartMithra
 
         private void TryFinalizePendingDelivery(FuelPoint fp)
         {
-            if (!(bool)fp.GetExtendedProperty(FinalizationPendingProperty, false))
+            PumpDelivery state = Delivery(fp);
+            if (!CloseInProgress(fp) || state.CheckingMeter)
                 return;
 
             DateTime now = DateTime.Now;
@@ -968,12 +1081,26 @@ namespace ASFuelControl.DartMithra
                         "FINAL DC2 TIMEOUT. USING BEST OBSERVED AMOUNT:{0}, VOLUME:{1}",
                         fp.DispensedAmount, fp.DispensedVolume));
                 }
-                CompleteDelivery(fp);
+                PendingDelivery pending = state.Pending;
+                if (pending == null)
+                    return;
+                bool regressed = previousVolume < pending.Volume || previousAmount < pending.Amount;
+                bool usableFinal = finalValuesReceived && !regressed;
+                decimal volume = usableFinal ? previousVolume : Math.Max(pending.Volume, fp.DispensedVolume);
+                decimal amount = usableFinal ? previousAmount : Math.Max(pending.Amount, fp.DispensedAmount);
+                fp.PendingDelivery.Record(pending, volume, amount, null, false);
+                state.StableDisplay = usableFinal && stableResponses >= 2;
+                state.CheckingMeter = true;
+                state.NextCheck = DateTime.MinValue;
+                state.OperatorCanRetry = true;
             }
         }
 
         private void BeginDeliveryFinalization(FuelPoint fp, bool immediate)
         {
+            PumpDelivery state = Delivery(fp);
+            if (state.Pending == null)
+                return;
             if ((bool)fp.GetExtendedProperty(FinalizationPendingProperty, false))
             {
                 if (immediate)
@@ -986,6 +1113,10 @@ namespace ASFuelControl.DartMithra
             }
 
             DateTime now = DateTime.Now;
+            fp.QueryAuthorize = false;
+            fp.QueryResume = false;
+            fp.Status = FuelPointStatusEnum.TransactionCompleted;
+            fp.DispenserStatus = fp.Status;
             fp.SetExtendedProperty(FinalizationPendingProperty, true);
             fp.SetExtendedProperty(FinalizationStartProperty, now);
             fp.SetExtendedProperty(FinalizationNextAttemptProperty,
@@ -993,32 +1124,10 @@ namespace ASFuelControl.DartMithra
             fp.SetExtendedProperty(FinalizationPreviousVolumeProperty, -1M);
             fp.SetExtendedProperty(FinalizationPreviousAmountProperty, -1M);
             fp.SetExtendedProperty(FinalizationStableResponsesProperty, 0);
+            fp.PendingDelivery.Record(state.Pending, fp.DispensedVolume, fp.DispensedAmount, null, false);
             LoggerFlow(string.Format(
                 "FINALIZE started pump={0}, immediate={1}, status={2}, nozzle={3}",
                 fp.Address, immediate, fp.Status, fp.ActiveNozzleIndex + 1));
-        }
-
-        private void CompleteDelivery(FuelPoint fp)
-        {
-            fp.SetExtendedProperty(FinalizationPendingProperty, false);
-            fp.SetExtendedProperty(PumpAuthorizedProperty, false);
-            fp.SetExtendedProperty(AuthorizationPendingProperty, false);
-
-            int saleNozzleIndex = (int)fp.GetExtendedProperty(
-                SaleNozzleIndexProperty, fp.ActiveNozzleIndex);
-            if (saleNozzleIndex >= 0 && saleNozzleIndex < fp.Nozzles.Count())
-                QueueTotals(fp.Nozzles.ElementAt(saleNozzleIndex), "post-sale");
-
-            fp.Status = FuelPointStatusEnum.Idle;
-            fp.DispenserStatus = FuelPointStatusEnum.Idle;
-            fp.ActiveNozzleIndex = -1;
-            LoggerFlow(string.Format(
-                "FINALIZE completed pump={0}, nozzle={1}, volume={2}, amount={3}; post-sale totalizer queued={4}",
-                fp.Address, saleNozzleIndex + 1, fp.DispensedVolume,
-                fp.DispensedAmount,
-                saleNozzleIndex >= 0 && saleNozzleIndex < fp.Nozzles.Count()));
-            PublishStatusData(fp, 0, -1);
-            PublishDispenserStatus(fp, "delivery-complete");
         }
 
         private byte[] ReadSerialResponse(int waitMilliseconds, int fuelPointAddress,
@@ -1226,6 +1335,7 @@ namespace ASFuelControl.DartMithra
             ref bool finalValuesReceived, ref decimal previousVolume, ref decimal previousAmount,
             ref int stableResponses)
         {
+            RememberClosingNozzleReports(fp, response);
             decimal volume;
             decimal amount;
             if (TryExtractFilledValues(response, fp, out volume, out amount))
@@ -1243,7 +1353,11 @@ namespace ASFuelControl.DartMithra
             }
 
             if (ContainsCompleteDataFrame(response, fp.Address))
-                ExecuteAndReadResponse(Commands.ACK(fp.Address), fp, 25, false);
+            {
+                byte[] ack = Commands.ACK(fp.Address);
+                byte[] reply = ExecuteAndReadResponse(ack, fp, 25, false);
+                RememberClosingNozzleReports(fp, reply);
+            }
         }
 
         private bool TryExtractFilledValues(byte[] response, FuelPoint fp, out decimal volume, out decimal amount)
@@ -1410,6 +1524,23 @@ namespace ASFuelControl.DartMithra
                 FuelPointStatusEnum previousStatus = fp.Status;
                 int previousNozzle = fp.ActiveNozzleIndex;
                 List<byte[]> dataFrames = GetCompleteDataFrames(response, fp.Address);
+                var recovery = Delivery(fp);
+                if (!recovery.Loaded)
+                {
+                    // Leave delivery frames unacknowledged for normal processing after restore.
+                    if (dataFrames.Count == 0 || recovery.RecoveryFramePending)
+                        return;
+                    if (!ObserveRecoveryStatus(fp, recovery, dataFrames))
+                    {
+                        recovery.RecoveryFramePending = true;
+                        return;
+                    }
+                    byte[] acknowledgement = Commands.ACK(fp.Address);
+                    byte[] next = ExecuteAndReadResponse(acknowledgement, fp, 25, false);
+                    var replies = GetCompleteDataFrames(next, fp.Address);
+                    recovery.RecoveryFramePending = replies.Count > 0 && !ObserveRecoveryStatus(fp, recovery, replies);
+                    return;
+                }
                 foreach (byte[] frame in dataFrames)
                 {
                     LoggerFlow(string.Format(
@@ -1466,11 +1597,41 @@ namespace ASFuelControl.DartMithra
             }
         }
 
+        private bool ObserveRecoveryStatus(FuelPoint fp, PumpDelivery recovery, List<byte[]> frames)
+        {
+            if (frames.Count != 1)
+                return false;
+            byte[] frame = frames[0];
+            if (frame.Length != 9 || frame[2] != 1 || frame[3] != 1 || (frame[4] > 1 && frame[4] != 7))
+                return false;
+            recovery.RecoveryStatus = new byte[] { frame[4] };
+            var status = frame[4] == 7 ? FuelPointStatusEnum.Close : FuelPointStatusEnum.Idle;
+            if (fp.Status != status)
+            {
+                fp.Status = status;
+                fp.DispenserStatus = status;
+                PublishDispenserStatus(fp, "status-during-recovery");
+            }
+            return true;
+        }
+
         private void HandleStatusTransaction(FuelPoint fp, byte[] clearData)
         {
             if (clearData == null || clearData.Length != 1)
                 return;
 
+            PumpDelivery state = Delivery(fp);
+            state.ReportedPumpStatus = clearData[0];
+            if (CloseInProgress(fp))
+            {
+                if ((fp.Status == FuelPointStatusEnum.Offline || fp.Status == FuelPointStatusEnum.Idle || fp.Status == FuelPointStatusEnum.Close) &&
+                    (clearData[0] <= 2 || (clearData[0] >= 4 && clearData[0] <= 7)))
+                {
+                    fp.Status = FuelPointStatusEnum.GetEndTotals;
+                    fp.DispenserStatus = fp.Status;
+                }
+                return;
+            }
             FuelPointStatusEnum previousStatus = fp.Status;
             bool previousAuthorized = (bool)fp.GetExtendedProperty(
                 PumpAuthorizedProperty, false);
@@ -1480,14 +1641,14 @@ namespace ASFuelControl.DartMithra
                 case 0x01:
                     fp.SetExtendedProperty(PumpAuthorizedProperty, false);
                     fp.SetExtendedProperty(AuthorizationPendingProperty, false);
-                    if (fp.Status == FuelPointStatusEnum.Work ||
+                    if (state.Restored || fp.Status == FuelPointStatusEnum.Work ||
                         fp.Status == FuelPointStatusEnum.TransactionCompleted ||
                         ((bool)fp.GetExtendedProperty(SaleStartedProperty, false) &&
                          fp.ActiveNozzleIndex >= 0))
                     {
                         BeginDeliveryFinalization(fp, false);
                     }
-                    else
+                    else if (clearData[0] != 0x01 || fp.Status != FuelPointStatusEnum.Nozzle || fp.ActiveNozzle == null)
                     {
                         fp.Status = FuelPointStatusEnum.Idle;
                         fp.DispenserStatus = FuelPointStatusEnum.Idle;
@@ -1499,7 +1660,8 @@ namespace ASFuelControl.DartMithra
                     fp.SetExtendedProperty(PumpAuthorizedProperty, true);
                     fp.SetExtendedProperty(AuthorizationPendingProperty, false);
                     fp.Halted = false;
-                    if (fp.Status != FuelPointStatusEnum.Nozzle && fp.Status != FuelPointStatusEnum.Work)
+                    fp.QueryAuthorize = false;
+                    if (fp.Status != FuelPointStatusEnum.Work)
                     {
                         fp.Status = FuelPointStatusEnum.Ready;
                         fp.DispenserStatus = FuelPointStatusEnum.Ready;
@@ -1507,6 +1669,12 @@ namespace ASFuelControl.DartMithra
                     break;
 
                 case 0x04:
+                    if (state.Pending == null && fp.ActiveNozzle != null)
+                    {
+                        // Work may arrive before the lift total. A previous sale's meter
+                        // reading cannot establish this delivery's opening counter.
+                        RememberOpening(fp.ActiveNozzle, -1);
+                    }
                     bool saleAlreadyStarted = (bool)fp.GetExtendedProperty(
                         SaleStartedProperty, false);
                     if (!saleAlreadyStarted)
@@ -1532,10 +1700,7 @@ namespace ASFuelControl.DartMithra
                 case 0x06:
                     fp.SetExtendedProperty(PumpAuthorizedProperty, false);
                     fp.SetExtendedProperty(AuthorizationPendingProperty, false);
-                    if (fp.Status == FuelPointStatusEnum.Work ||
-                        fp.Status == FuelPointStatusEnum.TransactionCompleted ||
-                        ((bool)fp.GetExtendedProperty(SaleStartedProperty, false) &&
-                         fp.ActiveNozzleIndex >= 0))
+                    if (state.Pending != null)
                     {
                         fp.Status = FuelPointStatusEnum.TransactionCompleted;
                         fp.DispenserStatus = FuelPointStatusEnum.TransactionCompleted;
@@ -1546,8 +1711,7 @@ namespace ASFuelControl.DartMithra
                 case 0x07:
                     fp.SetExtendedProperty(PumpAuthorizedProperty, false);
                     fp.SetExtendedProperty(AuthorizationPendingProperty, false);
-                    if ((bool)fp.GetExtendedProperty(SaleStartedProperty, false) &&
-                        fp.ActiveNozzleIndex >= 0)
+                    if (state.Pending != null)
                         BeginDeliveryFinalization(fp, true);
                     else
                     {
@@ -1575,9 +1739,18 @@ namespace ASFuelControl.DartMithra
             FuelPointStatusEnum previousStatus = fp.Status;
             int previousNozzle = fp.ActiveNozzleIndex;
             byte nozzleStatus = clearData[3];
+            PumpDelivery state = Delivery(fp);
+            if (CloseInProgress(fp))
+            {
+                state.DeferredNozzle = nozzleStatus;
+                return;
+            }
             if (nozzleStatus <= 0x0F)
             {
-                if (fp.Status == FuelPointStatusEnum.Work ||
+                state.NozzleWaitingForReset = 0;
+                fp.QueryAuthorize = false;
+                fp.QueryResume = false;
+                if (state.Pending != null || fp.Status == FuelPointStatusEnum.Work ||
                     fp.Status == FuelPointStatusEnum.TransactionCompleted)
                 {
                     BeginDeliveryFinalization(fp, false);
@@ -1603,23 +1776,48 @@ namespace ASFuelControl.DartMithra
             if (selectedNozzleIndex < 0 || selectedNozzleIndex >= fp.Nozzles.Count())
                 return;
 
+            if (state.Pending == null && (state.NozzleWaitingForReset != 0 ||
+                (state.ReportedPumpStatus != 0x01 && state.ReportedPumpStatus != 0x02 && state.ReportedPumpStatus != 0x04)))
+            {
+                state.NozzleWaitingForReset = nozzleStatus;
+                return;
+            }
+
+            if (state.Pending == null && fp.Status == FuelPointStatusEnum.Work)
+            {
+                fp.ActiveNozzleIndex = selectedNozzleIndex;
+                fp.SetExtendedProperty(SaleNozzleIndexProperty, selectedNozzleIndex);
+                RememberOpening(fp.Nozzles[selectedNozzleIndex], -1);
+                return;
+            }
             bool newLift = fp.ActiveNozzleIndex != selectedNozzleIndex ||
                 fp.Status == FuelPointStatusEnum.Idle ||
                 fp.Status == FuelPointStatusEnum.Offline ||
                 fp.Status == FuelPointStatusEnum.Close;
-
+            if (state.Pending != null && (state.Pending.Nozzle != selectedNozzleIndex + 1 ||
+                (newLift && !state.Restored)))
+            {
+                state.DeferredNozzle = nozzleStatus;
+                BeginDeliveryFinalization(fp, true);
+                return;
+            }
             fp.ActiveNozzleIndex = selectedNozzleIndex;
             fp.SetExtendedProperty(SaleNozzleIndexProperty, selectedNozzleIndex);
             if (newLift)
             {
-                fp.SetExtendedProperty(PreSaleTotalizerReadyProperty, false);
-                fp.SetExtendedProperty(SaleStartedProperty, false);
-                QueueTotals(fp.Nozzles.ElementAt(selectedNozzleIndex), "nozzle-lift");
+                if (state.Pending == null)
+                {
+                    fp.DispensedVolume = 0;
+                    fp.DispensedAmount = 0;
+                    fp.SetExtendedProperty(PreSaleTotalizerReadyProperty, false);
+                    fp.SetExtendedProperty(SaleStartedProperty, false);
+                    QueueTotals(fp.Nozzles[selectedNozzleIndex], "nozzle-lift");
+                }
                 ExecuteAndReadResponse(
                     Commands.AllowedNozzle(fp.Address, selectedNozzleIndex + 1), fp, 50, false);
             }
 
-            if (fp.Status != FuelPointStatusEnum.Work)
+            if (fp.Status != FuelPointStatusEnum.Work && fp.Status != FuelPointStatusEnum.Ready)
             {
                 fp.Status = FuelPointStatusEnum.Nozzle;
                 fp.DispenserStatus = FuelPointStatusEnum.Nozzle;

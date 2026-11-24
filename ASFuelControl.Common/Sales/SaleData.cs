@@ -13,8 +13,8 @@ namespace ASFuelControl.Common.Sales
         public event EventHandler SaleCompeted;
 
         decimal totalVolume = 0;
-        decimal totalEnd = 0;
-        decimal totalStart = 0;
+        internal decimal? ClosingReading { get; private set; }
+        internal decimal? OpeningReading { get; private set; }
         bool saleCompleted = false;
 
         public Guid NozzleId { set; get; }
@@ -36,11 +36,11 @@ namespace ASFuelControl.Common.Sales
         {
             set 
             { 
-                this.totalStart = value;
-                if(this.totalStart >= 0)
+                this.OpeningReading = value;
+                if(value >= 0)
                     this.SaleInitialized = DateTime.Now;
             }
-            get { return this.totalStart; }
+            get { return this.OpeningReading.GetValueOrDefault(); }
         }
 
         public bool IsReplacement { set; get; }
@@ -48,8 +48,30 @@ namespace ASFuelControl.Common.Sales
 
         public decimal TotalizerEnd
         {
-            set { this.totalEnd = value; }
-            get { return this.totalEnd; }
+            set { this.ClosingReading = value; }
+            get { return this.ClosingReading.GetValueOrDefault(); }
+        }
+
+        internal int? SampledMeterDecimalPlaces { get; private set; }
+
+        internal void CheckSampledMeterVolume(int decimalPlaces)
+        {
+            SampledMeterDecimalPlaces = decimalPlaces;
+            decimal scale = (decimal)Math.Pow(10, decimalPlaces);
+            decimal meterVolume = (TotalizerEnd - TotalizerStart) / scale;
+            InvalidSale = TotalizerStart < 0 || Math.Abs(meterVolume - TotalVolume) > 1;
+        }
+
+        public bool HasZeroMeterMovement
+        {
+            get { return AreMeterReadingsUnchanged(OpeningReading, ClosingReading); }
+        }
+
+        public bool HasClosingMeter { get { return ClosingReading >= 0; } }
+
+        public static bool AreMeterReadingsUnchanged(decimal? opening, decimal? closing)
+        {
+            return opening >= 0 && opening == closing;
         }
         public Guid VehicleId { set; get; }
         public Guid TraderId { set; get; }
@@ -73,6 +95,9 @@ namespace ASFuelControl.Common.Sales
         public TankSaleData[] TankData { set; get; }
         public bool IsOnSale { set; get; }
         public Guid SalesId { private set; get; }
+        public Guid? DeliveryId { private set; get; }
+        internal bool RequiresDeliveryOpening { get; set; }
+        internal bool EuromatCompletionSent { get; set; }
         public DateTime SaleInitialized { set; get; }
         public bool SaleStarted { set;get; }
         public string EuromatParameters { set; get; }
@@ -83,6 +108,18 @@ namespace ASFuelControl.Common.Sales
         public SaleData()
         {
             this.SalesId = Guid.NewGuid();
+        }
+
+        public SaleData(Guid deliveryId)
+        {
+            this.DeliveryId = deliveryId;
+            this.SalesId = deliveryId;
+        }
+
+        internal void BindDelivery(Guid deliveryId)
+        {
+            DeliveryId = deliveryId;
+            SalesId = deliveryId;
         }
 
         //public void CheckSale(int totalsDecimalPlaces)
