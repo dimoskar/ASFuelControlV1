@@ -33,6 +33,14 @@ namespace ASFuelControl.VirtualDevices
         public Guid VehicleId { set; get; }
         public Guid FillingFuelTypeId { set; get; }
         public Guid FillingOperationId { set; get; }
+
+        public bool CanStartWizardOperation
+        {
+            get
+            {
+                return TankStatus == Common.Enumerators.TankStatusEnum.Idle && FillingOperationId == Guid.Empty && !InitializeFilling && !InitializeExtraction;
+            }
+        }
         public string FillingOperationErrorSummary { get; set; }
 
         public bool FillingOperationRecoveryPending
@@ -279,6 +287,20 @@ namespace ASFuelControl.VirtualDevices
                 return this.GetTankVolume(this.CurrentFuelLevel);
             }
         }
+        public decimal AvailableDeliveryVolume
+        {
+            get
+            {
+                decimal level = CurrentFuelLevel;
+                if (level < 0 || TotalVolume <= 0 || MaxHeight <= 0 || TitrimetryLevels == null || TitrimetryLevels.Length == 0)
+                    return 0m;
+                decimal configuredMaximum = GetTankVolume(MaxHeight);
+                decimal usableVolume = Math.Min(configuredMaximum, 0.95m * TotalVolume);
+                decimal occupiedVolume = GetTankVolume(level);
+                return Math.Max(0m, usableVolume - occupiedVolume);
+            }
+        }
+
         public decimal CurrentVolumeNormalized
         {
             get

@@ -21,6 +21,7 @@ namespace ASFuelControl.Windows.UI.Catalogs
         int timeToWait = 0;
         List<UI.Controls.TankControl> tankControls = new List<Controls.TankControl>();
         Timer t = new Timer();
+        public Threads.ThreadController Controller { get; set; }
 
         public bool PreviousPageEnabled
         {
@@ -46,13 +47,11 @@ namespace ASFuelControl.Windows.UI.Catalogs
         {
             InitializeComponent();
 
-            this.radButton4.DataBindings.Add("Enabled", this, "PreviousPageEnabled");
-            this.radButton3.DataBindings.Add("Enabled", this, "NextPageEnabled");
-
             previousSize = new Size(405, 493);
             deliveryTime = Data.Implementation.OptionHandler.Instance.GetIntOption("DeliveryWaitingTime", 900) * 1000;
             literCheckTime = Data.Implementation.OptionHandler.Instance.GetIntOption("LiterCheckWaitingTime", 15) * 1000;
             this.waitingClock1.TimerCompleted += new EventHandler(waitingClock1_TimerCompleted);
+            this.RefreshPage();
         }
 
         void waitingClock1_TimerCompleted(object sender, EventArgs e)
@@ -123,8 +122,7 @@ namespace ASFuelControl.Windows.UI.Catalogs
             int col = 0;
             int row = 0;
             this.maxPages = (int)Math.Ceiling((decimal)tanks.Length / (decimal)8);
-            this.currentPage = 1;
-            this.radLabel2.Text = string.Format("Σελίδα {0} από {1}", this.currentPage, this.maxPages);
+            this.currentPage = this.maxPages > 0 ? 1 : 0;
 
             foreach (VirtualDevices.VirtualTank tank in tanks)
             {
@@ -156,7 +154,7 @@ namespace ASFuelControl.Windows.UI.Catalogs
                 this.tankControls.Add(tankC);
 
             }
-            this.RearangeControls2(false);
+            this.RefreshPage();
         }
 
         void tank_PropertyChanged(object sender, PropertyChangedEventArgs e)
@@ -190,7 +188,8 @@ namespace ASFuelControl.Windows.UI.Catalogs
             using (Forms.DeliveryForm dForm = new Forms.DeliveryForm())
             {
                 dForm.Tanks = this.tankControls.Select(t => t.Tank).ToArray();
-                dForm.ShowDialog();
+                dForm.Controller = this.Controller;
+                dForm.ShowDialog(this);
             }
         }
 
@@ -204,29 +203,28 @@ namespace ASFuelControl.Windows.UI.Catalogs
 
         private void radButton4_Click(object sender, EventArgs e)
         {
-            if (this.currentPage > 1)
+            if (this.PreviousPageEnabled)
             {
-                currentPage--;
-                this.radButton1.DataBindings[0].ReadValue();
-                this.radButton2.DataBindings[0].ReadValue();
-                this.RearangeControls2(false);
-                this.radLabel2.Text = string.Format("Σελίδα {0} από {1}", this.currentPage, this.maxPages);
-
+                this.currentPage--;
+                this.RefreshPage();
             }
         }
 
         private void radButton3_Click(object sender, EventArgs e)
         {
-            if (this.currentPage < this.maxPages)
+            if (this.NextPageEnabled)
             {
-                currentPage++;
-                this.radButton1.DataBindings[0].ReadValue();
-                this.radButton2.DataBindings[0].ReadValue();
-                this.RearangeControls2(false);
-                this.radLabel2.Text = string.Format("Σελίδα {0} από {1}", this.currentPage, this.maxPages);
+                this.currentPage++;
+                this.RefreshPage();
             }
         }
 
-        
+        private void RefreshPage()
+        {
+            this.RearangeControls2(false);
+            this.radButton4.Enabled = this.PreviousPageEnabled;
+            this.radButton3.Enabled = this.NextPageEnabled;
+            this.radLabel2.Text = string.Format("Σελίδα {0} από {1}", this.currentPage, this.maxPages);
+        }
     }
 }

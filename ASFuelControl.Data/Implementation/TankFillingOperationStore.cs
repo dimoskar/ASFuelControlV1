@@ -5,7 +5,7 @@ using ASFuelControl.Common.Sales;
 
 namespace ASFuelControl.Data.Implementation
 {
-    public class TankFillingOperationStore
+    public partial class TankFillingOperationStore
     {
         private readonly string connectionString;
 
@@ -54,6 +54,16 @@ namespace ASFuelControl.Data.Implementation
                         }
                         else
                         {
+                            if (operation.InvoiceLineId != Guid.Empty)
+                            {
+                                const string check = "SELECT DeliveryGroupId FROM dbo.InvoiceLine WITH (UPDLOCK,HOLDLOCK) WHERE InvoiceLineId=@id";
+                                using (var command = new SqlCommand(check, connection, transaction))
+                                {
+                                    command.Parameters.AddWithValue("@id", operation.InvoiceLineId);
+                                    if (command.ExecuteScalar() is Guid)
+                                        throw new InvalidOperationException("Η γραμμή παραστατικού έχει δεσμευθεί για παραλαβή.");
+                                }
+                            }
                             this.Insert(connection, transaction, operation);
                         }
                         transaction.Commit();

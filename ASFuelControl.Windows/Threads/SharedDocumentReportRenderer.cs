@@ -74,11 +74,11 @@ namespace ASFuelControl.Windows.Threads
             using (var reportData = new OpenAccessDataSource(db,"InvoiceLines"))
             {
                 var filling = db.TankFillings.Single(item => item.TankFillingId == snapshot.InvoiceId);
-                var line = filling.InvoiceLines.FirstOrDefault();
+                var line = filling.GetDeliveryLine();
                 if (line == null)
                     throw new InvalidOperationException("Η παραλαβή / εξαγωγή δεν έχει γραμμές για εκτύπωση.");
 
-                report.DataSource = reportData;
+                report.DataSource = filling.GetDeliveryReportSource(reportData);
                 report.ReportParameters[0].Value = filling.TankFillingId.ToString();
                 string description = line.Invoice.InvoiceType.InternalDeliveryDescription;
                 report.ReportParameters[1].Value = !string.IsNullOrWhiteSpace(description)

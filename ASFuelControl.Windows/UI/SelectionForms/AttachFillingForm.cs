@@ -50,13 +50,13 @@ namespace ASFuelControl.Windows.UI.SelectionForms
             if(tank == null)
                 return;
 
-            var q = database.InvoiceLines.Where(il => il.FuelTypeId == tank.FuelTypeId && !il.TankFillingId.HasValue && il.Invoice.TransactionDate <= dt2 && il.Invoice.TransactionDate >= dt1 && il.Invoice.InvoiceTypeId == this.deliveryType);
+            var q = database.InvoiceLines.Where(il => il.FuelTypeId == tank.FuelTypeId && !il.TankFillingId.HasValue && !il.DeliveryGroupId.HasValue && il.Invoice.TransactionDate <= dt2 && il.Invoice.TransactionDate >= dt1 && il.Invoice.InvoiceTypeId == this.deliveryType);
             this.invoiceLineRadGridView.DataSource = q;
 
-            var qtf = this.database.TankFillings.Where(tf => tf.TankId == tankId && tf.TransactionTime <= dt2 && tf.TransactionTime >= dt1 && tf.InvoiceLines.Count == 0).OrderBy(tf=>tf.TransactionTime);
+            var qtf = this.database.TankFillings.Where(tf => tf.TankId == tankId && tf.TransactionTime <= dt2 && tf.TransactionTime >= dt1 && !tf.SourceInvoiceLineId.HasValue && tf.InvoiceLines.Count == 0).OrderBy(tf=>tf.TransactionTime);
             this.tankFillingRadGridView.DataSource = qtf;
 
-            var qtf2 = this.database.TankFillings.Where(tf => tf.TankId == tankId && tf.TransactionTime <= dt2 && tf.TransactionTime >= dt1 && tf.InvoiceLines.Count > 0).OrderBy(tf => tf.TransactionTime);
+            var qtf2 = this.database.TankFillings.Where(tf => tf.TankId == tankId && tf.TransactionTime <= dt2 && tf.TransactionTime >= dt1 && (tf.SourceInvoiceLineId.HasValue || tf.InvoiceLines.Count > 0)).OrderBy(tf => tf.TransactionTime);
             this.radGridView1.DataSource = qtf2;
 
             var qtsl = database.TankLevelStartViews.Where(t => t.TankId == tankId && t.TansDate <= dt2 && t.TansDate >= dt1).OrderBy(t=>t.TansDate);

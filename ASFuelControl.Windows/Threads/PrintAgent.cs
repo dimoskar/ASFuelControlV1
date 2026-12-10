@@ -1186,7 +1186,7 @@ namespace ASFuelControl.Windows.Threads
             lines.Add(string.Format("Λήξη : {0:dd/MM/yyyy HH:mm}", tankFilling.TransactionTimeEnd));
 
             lines.Add(string.Format("Δεξαμενή : {0} - {1}", tankFilling.Tank.TankNumber, tankFilling.Tank.TankSerialNumber));
-            lines.Add(string.Format("Παραστατικό : {0}", tankFilling.InvoiceLines[0].Invoice.Description));
+            lines.Add(string.Format("Παραστατικό : {0}", tankFilling.GetDeliveryLine().Invoice.Description));
             lines.Add("ΤΙΜΕΣ ΕΝΑΡΞΗΣ");
             lines.Add(string.Format("Στάθμη Καυσίμου πρίν : {0}", tankFilling.LevelStart));
             lines.Add(string.Format("Θερμοκρασία πρίν : {0}", tankFilling.TankTemperatureStart));
@@ -1403,7 +1403,7 @@ namespace ASFuelControl.Windows.Threads
                             s.EventDate <= dtAlert)
                             .Where(AlertSubmissionPolicy.IsEligibleForMinistry);
                         var qTitration = db.Titrimetries.Where(t => !t.PrintDate.HasValue);
-                        var qFillings = db.TankFillings.Where(t => (t.SignSignature == null || t.SignSignature == "") && t.InvoiceLines.Count > 0);
+                        var qFillings = db.TankFillings.Where(t => (t.SignSignature == null || t.SignSignature == "") && (t.SourceInvoiceLineId.HasValue || t.InvoiceLines.Count > 0));
                         List<Data.Balance> balances = new List<Data.Balance>();
                         List<Data.SystemEvent> alerts = new List<Data.SystemEvent>();
                         List<Data.Titrimetry> titriemetries = new List<Data.Titrimetry>();
@@ -1661,7 +1661,7 @@ namespace ASFuelControl.Windows.Threads
                             {
                                 try
                                 {
-                                    if (tankFilling.InvoiceLines.Count == 0)
+                                    if ((!tankFilling.SourceInvoiceLineId.HasValue && tankFilling.InvoiceLines.Count == 0))
                                         continue;
                                     this.PrintTankFilling(db, tankFilling);
                                 }
@@ -2543,7 +2543,7 @@ namespace ASFuelControl.Windows.Threads
         private void PrintToPrinter(Data.TankFilling tankFilling, bool sharedWorkflowCompleted, bool printPhysical, string signature)
         {
             if (!sharedWorkflowCompleted && SharedInvoiceRuntime.HandlesDocument("TankFilling", tankFilling.TankFillingId)) { SharedInvoiceRuntime.ProcessDocument("TankFilling", tankFilling.TankFillingId); return; }
-            if(tankFilling.InvoiceLines.Count == 0)
+            if((!tankFilling.SourceInvoiceLineId.HasValue && tankFilling.InvoiceLines.Count == 0))
             {
                 if (sharedWorkflowCompleted)
                     throw new InvalidOperationException("Η παραλαβή / εξαγωγή δεν έχει γραμμές για αρχειοθέτηση.");
@@ -2555,11 +2555,11 @@ namespace ASFuelControl.Windows.Threads
                 using (Reports.Invoices.TankFillingReport report = new Reports.Invoices.TankFillingReport())
                 using (var reportData = new Telerik.Reporting.OpenAccessDataSource(db, "InvoiceLines"))
                 {
-                    report.DataSource = reportData;
+                    report.DataSource = tankFilling.GetDeliveryReportSource(reportData);
                     report.ReportParameters[0].Value = tankFilling.TankFillingId.ToString();
                     report.SetSignature(signature ?? tankFilling.SignSignature);
 
-                    string idd = tankFilling.InvoiceLines[0].Invoice.InvoiceType.InternalDeliveryDescription == null ? "" : tankFilling.InvoiceLines[0].Invoice.InvoiceType.InternalDeliveryDescription;
+                    string idd = tankFilling.GetDeliveryLine().Invoice.InvoiceType.InternalDeliveryDescription == null ? "" : tankFilling.GetDeliveryLine().Invoice.InvoiceType.InternalDeliveryDescription;
 
                     string alertDirectory = System.Environment.CurrentDirectory + "\\Παραλαβές";
 
@@ -3164,7 +3164,7 @@ namespace ASFuelControl.Windows.Threads
             Func<DateTime, string> dt = d => d.ToString("dd-MM-yyyy", gr);
             Func<DateTime, string> tm = d => d.ToString("HH:mm:ss", gr);
 
-            var invoiceLine = db.InvoiceLines.FirstOrDefault(i => i.TankFillingId.HasValue && i.TankFillingId == tf.TankFillingId);
+            var invoiceLine = tf.GetDeliveryLine();
             if (invoiceLine == null)
                 return "";
             var invoice = invoiceLine.Invoice;
@@ -3211,12 +3211,12 @@ namespace ASFuelControl.Windows.Threads
                 lines.Add("Στοιχεία Παραστατικών Αγοράς Καυσίμων");
                 lines.Add("Ονομασία Προμηθευτή: " + trader.Name + "   ΑΦΜ Προμηθευτή: " + trader.TaxRegistrationNumber);
                 lines.Add("Ειδος Παρ: " + invoice.InvoiceType.Description + "  Σειρά : " + invoice.Series + "  Αριθμός : " + invoice.Number + "  Ημ-νία : " + dt(invoice.TransactionDate));
-                lines.Add("Αριθμός Kυκλοφορίας Βυτιοφόρoυ:  " + (string.IsNullOrEmpty(vehicle.PlateNumber) ? "" : vehicle.PlateNumber));
+                lines.Add("Αριθμός Kυκλοφορίας Βυτιοφόρoυ:  " + (vehicle == null || string.IsNullOrEmpty(vehicle.PlateNumber) ? "" : vehicle.PlateNumber));
             }
-            lines.Add("Κωδ: : " + tf.Tank.FuelType.EnumeratorValue.ToString() + "  Καύσιμο:  " + tf.Tank.FuelType.Name + "  Παραλαμβανόμενη Ποσότητα: " + invoiceLine.Volume.ToString("0", gr) + "  Lt");
+            lines.Add("Κωδ: : " + tf.Tank.FuelType.EnumeratorValue.ToString() + "  Καύσιμο:  " + tf.Tank.FuelType.Name + "  Παραλαμβανόμενη Ποσότητα: " + (tf.SourceInvoiceLineId.HasValue ? tf.Volume : invoiceLine.Volume).ToString("0.00", gr) + "  Lt");
             lines.Add("Θερμοκρασία φόρτωσης καυσίμου:  " + invoiceLine.Temperature.ToString("0", gr) + "  oC");
             lines.Add("Πυκνότητα φόρτωσης καυσίμου:  " + invoiceLine.FuelDensity.ToString("0", gr) + "  gr-Lt");
-            lines.Add("Ανηγμένος όγκος φόρτωσης καυσίμου (15 oC):  " + invoiceLine.VolumeNormalized.ToString("0", gr) + "  Lt");
+            lines.Add("Ανηγμένος όγκος φόρτωσης καυσίμου (15 oC):  " + (tf.SourceInvoiceLineId.HasValue ? tf.VolumeNormalized : invoiceLine.VolumeNormalized).ToString("0.00", gr) + "  Lt");
             lines.Add("");
             lines.Add("");
 
@@ -3816,16 +3816,16 @@ namespace ASFuelControl.Windows.Threads
                 return;
             tankFillingsProcessed.Add(tankFilling.TankFillingId);
 
-            if (tankFilling == null || tankFilling.InvoiceLines.Count == 0)
+            if (tankFilling == null || (!tankFilling.SourceInvoiceLineId.HasValue && tankFilling.InvoiceLines.Count == 0))
                 return;
 
             using (Reports.Invoices.TankFillingReport report = new Reports.Invoices.TankFillingReport())
             using (var reportData = new Telerik.Reporting.OpenAccessDataSource(db, "InvoiceLines"))
             {
-                report.DataSource = reportData;
+                report.DataSource = tankFilling.GetDeliveryReportSource(reportData);
                 report.ReportParameters[0].Value = tankFilling.TankFillingId.ToString();
 
-                string idd = tankFilling.InvoiceLines[0].Invoice.InvoiceType.InternalDeliveryDescription == null ? "" : tankFilling.InvoiceLines[0].Invoice.InvoiceType.InternalDeliveryDescription;
+                string idd = tankFilling.GetDeliveryLine().Invoice.InvoiceType.InternalDeliveryDescription == null ? "" : tankFilling.GetDeliveryLine().Invoice.InvoiceType.InternalDeliveryDescription;
 
                 if (idd != "")
                     report.ReportParameters[1].Value = idd;

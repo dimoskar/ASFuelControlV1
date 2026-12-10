@@ -79,6 +79,13 @@ namespace ASFuelControl.Windows.UI.Forms
                             se.SentDate = new DateTime(1900,01,01);
                         relatedData = se;
                         break;
+                    case "DeliveryGroup":
+                        Guid lineId = Guid.Parse(rowData.EntityIdentity);
+                        var members = database.TankFillings.Where(f => f.SourceInvoiceLineId == lineId && !f.SentDateTime.HasValue).ToArray();
+                        foreach (var member in members)
+                            member.SentDateTime = new DateTime(1900, 1, 1);
+                        relatedData = members.FirstOrDefault();
+                        break;
                     case "TankFilling":
                         var tf = database.TankFillings.SingleOrDefault(s => s.TankFillingId.ToString().ToLower() == rowData.EntityIdentity.ToLower());
                         if (tf != null)

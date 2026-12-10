@@ -15,6 +15,13 @@ namespace ASFuelControl.Windows.UI.Forms
     public partial class InvoiceFormEx : RadForm
     {
         protected readonly ViewModels.InvoiceDetailsViewModel ivm;
+        internal Guid EditedInvoiceId
+        {
+            get
+            {
+                return this.ivm.InvoiceId;
+            }
+        }
         private readonly ViewModels.InvoiceEditorLayout editorLayout = ViewModels.InvoiceEditorLayout.Legacy;
         private bool invoiceTypeBindingValid = true;
         private DataSourceUpdateMode invoiceTypeBindingUpdateMode;

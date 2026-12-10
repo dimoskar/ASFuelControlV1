@@ -42,6 +42,12 @@ internal static class RecoveryDatabaseTests
             string migrate = Read(scripts, "UpdateDatabase72.sql");
             Execute(connection, migrate);
             Execute(connection, migrate);
+            string groups = Read(scripts, "UpdateDatabase73.sql");
+            Execute(connection, groups);
+            Execute(connection, groups);
+            string extractions = Read(scripts, "UpdateDatabase74.sql");
+            Execute(connection, extractions);
+            Execute(connection, extractions);
             var operation = new TankFillingData { OperationId = First, TankId = tank, DeliveryStarted = Start };
             DatabaseModel.CurrentUserId = Guid.NewGuid();
             Guid fillingId;
@@ -114,6 +120,7 @@ internal static class RecoveryDatabaseTests
             string auditSchema = Read(scripts, "UpdateDatabase14.sql");
             CreateStationTable(connection, auditSchema, "ChangeLog");
             VerifyLargeHistoryClose(connection, schema, tank);
+            VerifyGroupClose(connection, tank);
             Console.WriteLine("Passed ORM recovery, ambiguous timestamps, invoice links, migration and repair guards.");
         }
         finally
@@ -219,6 +226,89 @@ internal static class RecoveryDatabaseTests
     private static void FailSave(object sender, DatabaseChangeArgs args)
     {
         throw new OutOfMemoryException("Injected before the close commits.");
+    }
+
+    private static void VerifyGroupClose(string connection, Guid firstTank)
+    {
+        Guid secondTank = Guid.NewGuid();
+        Guid sourceId = Guid.NewGuid();
+        Execute(connection, @"DELETE dbo.TankFillingOperation;
+            CREATE TABLE dbo.Invoice(InvoiceId uniqueidentifier PRIMARY KEY,InvoiceTypeId uniqueidentifier,Number int);
+            CREATE TABLE dbo.InvoiceType(InvoiceTypeId uniqueidentifier PRIMARY KEY,DeliveryType int,TransactionType int);
+            DECLARE @fuel uniqueidentifier=(SELECT TOP 1 FuelTypeId FROM dbo.Tank);
+            DECLARE @inv uniqueidentifier=NEWID(), @type uniqueidentifier=NEWID(), @cal uniqueidentifier=NEWID();
+            INSERT dbo.InvoiceType VALUES(@type,0,1); INSERT dbo.Invoice VALUES(@inv,@type,123);
+            INSERT dbo.InvoiceLine(InvoiceLineId,InvoiceId,Volume,VolumeNormalized,TotalPrice,UnitPrice,VatAmount,VatPercentage,DiscountAmount,Temperature,FuelDensity,FuelTypeId,
+                UnitPriceWhole,DiscountAmountWhole,UnitPriceRetail,DiscountAmountRetail,DiscountPercentage)
+                VALUES(@id,@inv,500,501,0,2,0,0,0,15,830,@fuel,0,0,0,0,0);
+            INSERT dbo.Tank(TankId,FuelTypeId,TotalVolume,OffsetVolume,PhysicalState,Channel,Address,AtgProbeTypeId,CommunicationControllerId,
+                MaxWaterHeight,MinFuelHeight,MaxFuelHeight,TankNumber,TankSerialNumber,FuelLevel,WaterLevel,Temperatire,OffestWater)
+                VALUES(@tank,@fuel,50000,10,0,1,1,NEWID(),NEWID(),10,0,2000,4,'TEST2',110,1,15,0);
+            INSERT dbo.Titrimetry(TitrimetryId,TankId,TitrationDate) VALUES(@cal,@tank,'20200101');
+            INSERT dbo.TitrimetryLevel(TitrimetryLevelId,TitrimetryId,Height,Volume) VALUES(NEWID(),@cal,100,1000),(NEWID(),@cal,200,2000);
+            INSERT dbo.TankPrice VALUES(NEWID(),@tank,1,'20200101',830);", sourceId, secondTank);
+        Guid fuel;
+        using (var db = new DatabaseModel(connection))
+        {
+            fuel = db.Tanks.First(t => t.TankId == firstTank).FuelTypeId;
+        }
+        var store = new ASFuelControl.Data.Implementation.TankFillingOperationStore(connection);
+        var members = new TankFillingOperation[2];
+        for (int i = 0; i < members.Length; i++)
+        {
+            members[i] = new TankFillingOperation { OperationId = Guid.NewGuid(), TankId = i == 0 ? firstTank : secondTank,
+                InvoiceLineId = sourceId, FuelTypeId = fuel, DeliveryStarted = Start, Started = Start,
+                StartValues = new ASFuelControl.Common.TankValues { FuelHeight = 100, CurrentTemperatur = 15, LastMeasureTime = Start } };
+        }
+        bool overCapacityRejected = false;
+        try
+        {
+            store.StartSelection(members, sourceId, 499.99m);
+        }
+        catch (InvalidOperationException)
+        {
+            overCapacityRejected = true;
+        }
+        Check(overCapacityRejected, "The invoice exceeded the selected capacity.");
+        store.StartSelection(members, sourceId, 500m);
+        for (int i = 0; i < members.Length; i++)
+        {
+            members[i].EndValues = new ASFuelControl.Common.TankValues { FuelHeight = i == 0 ? 120 : 130, CurrentTemperatur = 15 };
+            members[i].State = TankFillingOperationState.ReadyToComplete;
+            store.Save(members[i]);
+        }
+        var ended = Start.AddHours(1);
+        var early = store.Arrive(members[0].OperationId, ended);
+        Check(early.Length == 0, "End snapshots alone finalized a group before its last idle transition.");
+        var finished = store.Arrive(members[1].OperationId, ended);
+        Check(finished.Length == 2, "Both selected tanks must return to idle.");
+        using (var interrupted = new DatabaseModel(connection))
+        {
+            interrupted.PropagateSaveFailures = true;
+            interrupted.BeforeInsert += FailSave;
+            try
+            {
+                ASFuelControl.Data.Implementation.DeliveryAllocation.SaveGroup(interrupted, finished, members[1].OperationId);
+                throw new Exception("Injected failure did not propagate.");
+            }
+            catch (OutOfMemoryException) { }
+        }
+        Execute(connection, "IF EXISTS(SELECT 1 FROM dbo.TankFilling WHERE SourceInvoiceLineId=@id) THROW 51000,'Partial group commit',1", sourceId);
+        foreach (var member in members)
+        {
+            using (var retry = new DatabaseModel(connection))
+            {
+                retry.PropagateSaveFailures = true;
+                var filling = ASFuelControl.Data.Implementation.DeliveryAllocation.SaveGroup(retry, finished, member.OperationId);
+                Check(filling.TankId == member.TankId && filling.SourceInvoiceLineId == sourceId, "Replay returned another tank's filling.");
+            }
+        }
+        Execute(connection, @"IF (SELECT COUNT(*) FROM dbo.TankFilling WHERE SourceInvoiceLineId=@id)<>2
+            OR (SELECT SUM(Volume) FROM dbo.TankFilling WHERE SourceInvoiceLineId=@id)<>500
+            OR (SELECT SUM(VolumeNormalized) FROM dbo.TankFilling WHERE SourceInvoiceLineId=@id)<>501
+            OR NOT EXISTS(SELECT 1 FROM dbo.TankFilling WHERE SourceInvoiceLineId=@id AND TankId=@tank AND Volume=200 AND VolumeNormalized=200.4)
+            THROW 51000,'Incorrect shared-line allocation',1", sourceId, firstTank);
+        Console.WriteLine("Passed multi-tank idle gating, proportional allocation, atomic rollback and idempotent replay.");
     }
 
     private static string Read(string folder, string file)

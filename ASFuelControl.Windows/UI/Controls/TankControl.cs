@@ -87,7 +87,7 @@ namespace ASFuelControl.Windows.UI.Controls
 
             this.tankGauge1.Temperature = this.tank.CurrentTemperature;
 
-            this.label3.Text = string.Format("Διαθέσιμος Όγκος : {0} Lt", decimal.Round((decimal)0.95 * this.Tank.TotalVolume - this.Tank.CurrentVolume, 0));
+            this.label3.Text = string.Format("Διαθέσιμος Όγκος : {0:N0} Lt", this.Tank.AvailableDeliveryVolume);
 
             if (this.tank.MaxHeight == 0)
             {
@@ -165,7 +165,7 @@ namespace ASFuelControl.Windows.UI.Controls
             }
             else
             {
-                this.btnFillingStart.Enabled = true;
+                this.btnFillingStart.Enabled = this.Tank.FillingOperationId == Guid.Empty;
                 this.btnFillingCancel.Enabled = false;
                 this.btnFillingEnd.Enabled = false;
             }
@@ -293,7 +293,7 @@ namespace ASFuelControl.Windows.UI.Controls
                         if (res == DialogResult.Cancel)
                             return;
 
-                        decimal allowedVolume = this.Tank.GetTankVolume(this.Tank.MaxHeight) - this.Tank.CurrentVolume;
+                        decimal allowedVolume = this.Tank.AvailableDeliveryVolume;
                         if (siv.InvoicedVolume > allowedVolume)
                         {
                             decimal diff = siv.InvoicedVolume - allowedVolume;

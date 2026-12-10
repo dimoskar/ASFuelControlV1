@@ -16,6 +16,9 @@ internal static class Program
         try
         {
             VerifyInitializationWaitsForDatabase();
+            VerifyDeliveryAllocation();
+            VerifyIdleEligibility();
+            VerifyAvailableDeliveryVolume();
             VerifyDurableLifecycle();
             VerifyRestartRecovery();
             VerifyErrorRecoveryWithoutRestart();
@@ -30,6 +33,54 @@ internal static class Program
             Console.Error.WriteLine(ex);
             return 1;
         }
+    }
+
+    private static void VerifyIdleEligibility()
+    {
+        var tank = CreateTank();
+        foreach (ASFuelControl.Common.Enumerators.TankStatusEnum status in Enum.GetValues(typeof(ASFuelControl.Common.Enumerators.TankStatusEnum)))
+        {
+            tank.TankStatus = status;
+            Assert(tank.CanStartWizardOperation == (status == ASFuelControl.Common.Enumerators.TankStatusEnum.Idle), "Unexpected eligibility for " + status);
+        }
+        tank.TankStatus = ASFuelControl.Common.Enumerators.TankStatusEnum.Idle;
+        tank.FillingOperationId = Guid.NewGuid();
+        Assert(!tank.CanStartWizardOperation, "An idle tank awaiting commit was available.");
+    }
+
+    private static void VerifyAvailableDeliveryVolume()
+    {
+        var tank = CreateTank();
+        tank.TotalVolume = 10000m;
+        tank.TitrimetryLevels = new[]
+        {
+            new VirtualTitrimetryLevel(4000m, 50m, 0m, 0m),
+            new VirtualTitrimetryLevel(10000m, 100m, 0m, 0m)
+        };
+        tank.CurrentFuelLevel = 50m;
+        tank.MaxHeight = 100m;
+        Assert(tank.AvailableDeliveryVolume == 5500m, "Capacity must respect the 95% limit.");
+        tank.MaxHeight = 90m;
+        Assert(tank.AvailableDeliveryVolume == 4800m, "A lower calibrated fill height must take precedence.");
+        tank.CurrentFuelLevel = 60m;
+        Assert(tank.AvailableDeliveryVolume == 3600m, "Capacity must follow live fuel height.");
+        tank.CurrentFuelLevel = 95m;
+        Assert(tank.AvailableDeliveryVolume == 0m, "An overfull tank cannot provide negative space.");
+        tank.TitrimetryLevels = null;
+        Assert(tank.AvailableDeliveryVolume == 0m, "Missing calibration cannot provide space.");
+    }
+
+    private static void VerifyDeliveryAllocation()
+    {
+        decimal[] ambient = { 1495, 2501, 998 };
+        decimal[] corrected = { 1502, 2508, 1000 };
+        var shares = ASFuelControl.Data.Implementation.DeliveryAllocation.Split(5000, ambient);
+        var normalized = ASFuelControl.Data.Implementation.DeliveryAllocation.Split(5010, corrected);
+        Assert(shares[0] == 1496.80m && shares[0] + shares[1] + shares[2] == 5000m, "Ambient shares must reconcile.");
+        Assert(normalized[0] == 1502 && normalized[1] == 2508 && normalized[2] == 1000, "15°C uses its own weights.");
+        decimal[] equal = { 1, 0, 1, 1 };
+        var residual = ASFuelControl.Data.Implementation.DeliveryAllocation.Split(1, equal);
+        Assert(residual[1] == 0 && residual[0] + residual[2] + residual[3] == 1, "Rounding lost a centilitre.");
     }
 
     private static void VerifyInitializationWaitsForDatabase()

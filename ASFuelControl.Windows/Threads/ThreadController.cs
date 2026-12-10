@@ -109,6 +109,11 @@ namespace ASFuelControl.Windows.Threads
             return this.controllerThread.GetTanks();
         }
 
+        public void StartTankSelection(VirtualTank[] tanks, Guid lineId, Guid fuelId, Guid typeId, Guid vehicleId, Guid traderId)
+        {
+            this.controllerThread.StartTankSelection(tanks, lineId, fuelId, typeId, vehicleId, traderId, this.tankFillingOperationStore);
+        }
+
         public VirtualDispenser[] GetDispensers()
         {
             if(this.controllerThread == null)
@@ -1629,7 +1634,7 @@ namespace ASFuelControl.Windows.Threads
             }
             if (e.ChangeType == Common.Sales.TankFillingOperationChangeType.Delete)
             {
-                this.tankFillingOperationStore.Delete(e.Operation.OperationId);
+                this.tankFillingOperationStore.CancelSelectionMember(e.Operation.OperationId);
                 return;
             }
             this.tankFillingOperationStore.Save(e.Operation);
@@ -1777,7 +1782,28 @@ namespace ASFuelControl.Windows.Threads
                     throw new Exception(message);
                 }
 
-                Data.TankFilling tankFilling = operationDatabase.FindFillingForOperation(filling);
+                DateTime measuredEnd = filling.EndValues == null ? DateTime.MinValue : filling.EndValues.LastMeasureTime;
+                Guid? extractionTraderId;
+                var group = this.tankFillingOperationStore.Arrive(filling.OperationId, measuredEnd, out extractionTraderId);
+                Data.TankFilling tankFilling;
+                if (group == null)
+                {
+                    tankFilling = operationDatabase.FindFillingForOperation(filling);
+                }
+                else
+                {
+                    tankFilling = operationDatabase.TankFillings.SingleOrDefault(f => f.OperationId == filling.OperationId);
+                    if (tankFilling == null && group.Length == 0)
+                    {
+                        this.controllerThread.DeferPendingFilling(filling);
+                        this.ScheduleTankFillingRetry();
+                        return;
+                    }
+                    if (tankFilling == null)
+                    {
+                        tankFilling = DeliveryAllocation.SaveGroup(operationDatabase, group, filling.OperationId, extractionTraderId);
+                    }
+                }
                 if (tankFilling == null)
                 {
                     if (filling.DeliveryStarted.Year < 2000)

@@ -31,7 +31,8 @@ Copyright (C) 2007-2015 Telerik AD. All rights reserved.
   <!-- Register the enhancement tasks from the enhancer assembly -->
   <UsingTask TaskName="OpenAccessDeploy" AssemblyFile="$(EnhancerAssembly)" Condition="'$(UseXmlMapping)'=='true'"/>
   <UsingTask TaskName="OpenAccessClean" AssemblyFile="$(EnhancerAssembly)"  Condition="Exists('$(EnhancerAssembly)')" />
-  <UsingTask TaskName="OpenAccessEnhancer" AssemblyFile="$(EnhancerAssembly)" Condition="'$(Use64BitEnhancer)'!='true'"/>
+  <!-- Reports loads the x86 Communication dependency during metadata discovery. -->
+  <UsingTask TaskName="OpenAccessEnhancer" Architecture="x86" AssemblyFile="$(EnhancerAssembly)" Condition="'$(Use64BitEnhancer)'!='true'"/>
   <UsingTask TaskName="OpenAccessValidateMapping" AssemblyFile="$(EnhancerAssembly)"  Condition="'$(ValidateMapping)'=='true'"/>
 
   <ItemGroup>

@@ -169,6 +169,24 @@ namespace ASFuelControl.Windows.Threads
             this.connectionString = connectionString;
         }
 
+        public DateTime? GetDeliveryGroupAcceptance(Guid invoiceLineId)
+        {
+            EnsureSchema();
+            using (var connection = new SqlConnection(connectionString))
+            using (var command = CreateCommand(connection, null, @"
+SELECT CompletedUtc FROM dbo.OutboundSubmission
+WHERE EntityType = N'DeliveryGroup' AND EntityId = @line AND Destination = N'GGPS FuelFlow' AND Status = N'Completed';"))
+            {
+                Add(command, "@line", SqlDbType.UniqueIdentifier, invoiceLineId);
+                connection.Open();
+                object timestamp = command.ExecuteScalar();
+                if (timestamp == null || timestamp == DBNull.Value)
+                    return null;
+                DateTime acceptedUtc = DateTime.SpecifyKind((DateTime)timestamp, DateTimeKind.Utc);
+                return acceptedUtc.ToLocalTime();
+            }
+        }
+
         public OutboundSubmissionAttempt StartAttempt(
             string entityType,
             Guid entityId,

@@ -268,7 +268,7 @@ namespace ASFuelControl.Communication
             }
         }
 
-        public string SendDelivery(ClientHeader header, DeliveryNoteClass delivery)
+        public virtual string SendDelivery(ClientHeader header, DeliveryNoteClass delivery)
         {
             try
             {

@@ -60,7 +60,7 @@ namespace CreateTankFilling
                     return;
                 }
                 var q1 = database.InvoiceLines.Where(il =>
-                !il.TankFillingId.HasValue &&
+                !il.TankFillingId.HasValue && !il.DeliveryGroupId.HasValue &&
                 il.Invoice.InvoiceType.TransactionType == 1 &&
                 il.FuelTypeId == tank.FuelTypeId &&
                 il.Invoice.TransactionDate.Date <= dateTimePicker1.Value.AddDays(1) &&

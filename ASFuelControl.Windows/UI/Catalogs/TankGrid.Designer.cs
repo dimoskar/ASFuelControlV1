@@ -66,8 +66,8 @@
             // 
             this.panel2.BackColor = System.Drawing.Color.Gainsboro;
             this.panel2.Controls.Add(this.labelTitle);
-            this.panel2.Controls.Add(this.radButton2);
             this.panel2.Controls.Add(this.waitingClock1);
+            this.panel2.Controls.Add(this.radButton2);
             this.panel2.Controls.Add(this.radButton1);
             this.panel2.Controls.Add(this.panel3);
             this.panel2.Dock = System.Windows.Forms.DockStyle.Fill;
@@ -90,7 +90,7 @@
             // 
             // radButton2
             // 
-            this.radButton2.Dock = System.Windows.Forms.DockStyle.Left;
+            this.radButton2.Dock = System.Windows.Forms.DockStyle.Right;
             this.radButton2.Font = new System.Drawing.Font("Segoe UI", 14.25F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(161)));
             this.radButton2.Image = global::ASFuelControl.Windows.Properties.Resources.Tank_48;
             this.radButton2.Location = new System.Drawing.Point(0, 0);
@@ -100,7 +100,7 @@
             this.radButton2.Text = "Παραλαβή / Εξαγωγή";
             this.radButton2.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
             this.radButton2.TextWrap = true;
-            this.radButton2.Visible = false;
+            this.radButton2.Visible = true;
             this.radButton2.Click += new System.EventHandler(this.radButton2_Click);
             // 
             // waitingClock1

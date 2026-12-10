@@ -11,6 +11,7 @@ namespace ASFuelControl.Common.Enumerators
         TankFilling,
         SalesTransaction,
         FuelTypePrice,
-        Balance
+        Balance,
+        DeliveryGroup
     }
 }

@@ -8,10 +8,16 @@ namespace ASFuelControl.Windows.UI.Forms
     {
         public static InvoiceFormEx SelectForNewInvoice(IWin32Window owner)
         {
+            return SelectForNewInvoice(owner, null);
+        }
+
+        internal static InvoiceFormEx SelectForNewInvoice(IWin32Window owner, Guid[] allowedInvoiceTypes)
+        {
             using (var selection = new SelectionForms.InvoiceTypeSelection())
             {
                 selection.FilterAdminView = true;
                 selection.HideCancelationTypes = true;
+                selection.AllowedInvoiceTypes = allowedInvoiceTypes;
                 if (selection.ShowDialog(owner) != DialogResult.OK)
                     return null;
 

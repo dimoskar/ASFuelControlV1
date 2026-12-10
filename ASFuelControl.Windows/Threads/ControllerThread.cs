@@ -372,6 +372,57 @@ namespace ASFuelControl.Windows.Threads
             workFlow.RestoreOperation(operation);
         }
 
+        public void StartTankSelection(VirtualTank[] selected, Guid sourceId, Guid fuelId, Guid invoiceTypeId, Guid vehicleId, Guid traderId, Data.Implementation.TankFillingOperationStore store)
+        {
+            var ids = selected.Select(t => t.TankId).Distinct().ToArray();
+            var flows = this.tankWorkFlows.Where(w => ids.Contains(w.Tank.TankId)).OrderBy(w => w.Tank.TankId).ToArray();
+            if (flows.Length == 0 || flows.Length != selected.Length)
+                throw new InvalidOperationException("Μη έγκυρη επιλογή δεξαμενών.");
+            int locked = 0;
+            try
+            {
+                foreach (var flow in flows)
+                {
+                    System.Threading.Monitor.Enter(flow);
+                    locked++;
+                }
+                decimal availableVolume = 0m;
+                var operations = new Common.Sales.TankFillingOperation[flows.Length];
+                for (int i = 0; i < flows.Length; i++)
+                {
+                    var tank = flows[i].Tank;
+                    if (!tank.CanStartWizardOperation || ((sourceId != Guid.Empty || fuelId != Guid.Empty) && tank.FuelTypeId != fuelId))
+                        throw new InvalidOperationException("Η δεξαμενή " + tank.TankNumber + " δεν είναι διαθέσιμη.");
+                    if (sourceId != Guid.Empty)
+                        availableVolume += tank.AvailableDeliveryVolume;
+                    var now = DateTime.Now;
+                    operations[i] = new Common.Sales.TankFillingOperation
+                    {
+                        TankId = tank.TankId, OperationId = Guid.NewGuid(), InvoiceLineId = sourceId,
+                        InvoiceTypeId = invoiceTypeId, VehicleId = vehicleId, FuelTypeId = tank.FuelTypeId,
+                        Mode = sourceId == Guid.Empty ? Common.Sales.TankFillingData.DataModeEnum.Extraction : Common.Sales.TankFillingData.DataModeEnum.Filling,
+                        State = Common.Sales.TankFillingOperationState.Initialized, Started = now, DeliveryStarted = now,
+                        StartValues = new Common.TankValues { FuelHeight = tank.CurrentFuelLevel, WaterHeight = tank.CurrentWaterLevel,
+                            CurrentTemperatur = tank.CurrentTemperature, LastMeasureTime = now }
+                    };
+                }
+                store.StartSelection(operations, sourceId, availableVolume, traderId);
+                for (int i = 0; i < flows.Length; i++)
+                {
+                    flows[i].RestoreOperation(operations[i]);
+                    flows[i].Tank.FillingOperationRecoveryPending = false;
+                }
+            }
+            finally
+            {
+                while (locked > 0)
+                {
+                    locked--;
+                    System.Threading.Monitor.Exit(flows[locked]);
+                }
+            }
+        }
+
         public void AdoptPersistedTankFillingOperation(Guid tankId, Guid operationId)
         {
             ASFuelControl.Tank.TankWorkFlow workFlow = this.tankWorkFlows.Where(t => t.Tank.TankId == tankId).FirstOrDefault();

@@ -68,7 +68,7 @@ namespace ASFuelControl.Windows.UI.Forms
         private void LoadTankFillings()
         {
             this.tankFillingBindingSource.DataSource = this.database.TankFillings.Where(t => t.TransactionTime <= this.radDateTimePicker3.Value && t.TransactionTime >= this.radDateTimePicker4.Value &&
-                t.LevelEnd > t.LevelStart && t.InvoiceLines.Count > 0 && Math.Abs(t.VolumeNormalized - t.VolumeRealNormalized) > this.radSpinEditor1.Value).OrderByDescending(t => t.TransactionTime);
+                t.LevelEnd > t.LevelStart && (t.SourceInvoiceLineId.HasValue || t.InvoiceLines.Count > 0) && Math.Abs(t.VolumeNormalized - t.VolumeRealNormalized) > this.radSpinEditor1.Value).OrderByDescending(t => t.TransactionTime);
             this.tankFillingBindingSource.ResetBindings(false);
         }
 

@@ -998,7 +998,7 @@ namespace ASFuelControl.Windows
                 if (res == DialogResult.Cancel)
                     return;
 
-                decimal allowedVolume = tank.GetTankVolume(tank.MaxHeight) - tank.CurrentVolume;
+                decimal allowedVolume = tank.AvailableDeliveryVolume;
                 if (siv.InvoicedVolume > allowedVolume)
                 {
                     decimal diff = siv.InvoicedVolume - allowedVolume;
@@ -1349,6 +1349,7 @@ namespace ASFuelControl.Windows
             if (this.tankGrid == null)
             {
                 this.tankGrid = new UI.Catalogs.TankGrid();
+                this.tankGrid.Controller = this.controller;
                 this.mainPanel.Controls.Add(this.tankGrid);
 
                 this.tankGrid.Dock = DockStyle.Fill;
@@ -1522,6 +1523,7 @@ namespace ASFuelControl.Windows
             if (this.tankGrid == null)
             {
                 this.tankGrid = new UI.Catalogs.TankGrid();
+                this.tankGrid.Controller = this.controller;
                 this.tankGrid.LoadGrid(this.controller.GetTanks());
                 this.mainPanel.Controls.Add(this.tankGrid);
 

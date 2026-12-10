@@ -88,7 +88,7 @@ namespace ASFuelControl.Windows.UI.SelectionForms
             this.returnsGuid = Data.Implementation.OptionHandler.Instance.GetGuidOption("ReturnInvoiceType", Guid.Empty);
 
             var q1 = this.database.InvoiceLines.Where(il =>
-                !il.TankFillingId.HasValue &&
+                !il.TankFillingId.HasValue && !il.DeliveryGroupId.HasValue &&
                 il.Invoice.InvoiceType.TransactionType == 1 &&
                 il.FuelTypeId == this.FuelTypeId &&
                 il.Invoice.TransactionDate.Date <= dateTo &&
@@ -107,7 +107,7 @@ namespace ASFuelControl.Windows.UI.SelectionForms
                 )
             );
 
-            var q2 = this.database.InvoiceLines.Where(il => !il.TankFillingId.HasValue && il.FuelTypeId == this.FuelTypeId &&
+            var q2 = this.database.InvoiceLines.Where(il => !il.TankFillingId.HasValue && !il.DeliveryGroupId.HasValue && il.FuelTypeId == this.FuelTypeId &&
                il.Invoice.InvoiceTypeId == literCheckGuid && il.Invoice.TransactionDate.Date <= dateTo && il.Invoice.TransactionDate.Date >= dateFrom &&
                il.Invoice.Number > 0 && il.VolumeNormalized > 0 && il.Temperature < 60 && il.Volume > 0 && il.FuelDensity > 500 && il.FuelDensity < 900);
 
@@ -120,7 +120,7 @@ namespace ASFuelControl.Windows.UI.SelectionForms
             Guid mixTypeId = qmix == null ? Guid.Empty : qmix.FuelTypeId;
 
             var q3 = this.database.InvoiceLines.Where(il =>
-                !il.TankFillingId.HasValue &&
+                !il.TankFillingId.HasValue && !il.DeliveryGroupId.HasValue &&
                 il.Invoice.InvoiceType.TransactionType == 0 &&
                 il.Invoice.InvoiceType.IsInternal.HasValue &&
                 il.Invoice.InvoiceType.IsInternal.Value &&

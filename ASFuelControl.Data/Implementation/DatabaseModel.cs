@@ -1197,6 +1197,35 @@ namespace ASFuelControl.Data
                         decimal invoicedVol = qDelivery.Sum(i => i.Volume);
                         decimal invoicedVol15 = qDelivery.Sum(i => i.VolumeNormalized);
 
+                        foreach (var filling in q1.Where(f => f.SourceInvoiceLineId.HasValue))
+                        {
+                            var line = filling.GetDeliveryLine();
+                            var type = line.Invoice.InvoiceType;
+                            if (type.IncludeInBalance != true)
+                                continue;
+                            switch ((Common.Enumerators.DeliveryTypeEnum?)type.DeliveryType)
+                            {
+                                case Common.Enumerators.DeliveryTypeEnum.Delivery:
+                                    fillingsVol += filling.VolumeReal;
+                                    fillingsVol15 += filling.VolumeRealNormalized;
+                                    invoicedVol += filling.Volume;
+                                    invoicedVol15 += filling.VolumeNormalized;
+                                    break;
+                                case Common.Enumerators.DeliveryTypeEnum.Return:
+                                case Common.Enumerators.DeliveryTypeEnum.TransfusionIn:
+                                    fillingsRestVol += filling.VolumeReal;
+                                    fillingsRestVol15 += filling.VolumeRealNormalized;
+                                    break;
+                                case Common.Enumerators.DeliveryTypeEnum.Drain:
+                                    if (type.InvoiceTypeId == literCheckType)
+                                        break;
+                                    goto case Common.Enumerators.DeliveryTypeEnum.TransfusionOut;
+                                case Common.Enumerators.DeliveryTypeEnum.TransfusionOut:
+                                    fillingsRestOutVol += filling.VolumeReal;
+                                    fillingsRestOutVol15 += filling.VolumeRealNormalized;
+                                    break;
+                            }
+                        }
                         fillingsDelivery.Add(tank, fillingsVol);
                         fillingsDelivery15.Add(tank, fillingsVol15);
 
@@ -3172,7 +3201,7 @@ namespace ASFuelControl.Data
         {
             get
             {
-                return this.InvoiceLines.Where(il => !il.TankFillingId.HasValue).ToArray();
+                return this.InvoiceLines.Where(il => !il.TankFillingId.HasValue && !il.DeliveryGroupId.HasValue).ToArray();
             }
         }
 
@@ -4483,7 +4512,7 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
             DateTime lastFillingDate = DateTime.MinValue;
             DateTime lastSaleDate = DateTime.MinValue;
-            TankFilling lastFilling = db.TankFillings.Where(t => t.TankId == this.TankId && (t.InvoiceLines.Any() || t.LevelStart > t.LevelEnd)).OrderByDescending(t => t.TransactionTimeEnd).ThenByDescending(t => t.TankFillingId).FirstOrDefault();
+            TankFilling lastFilling = db.TankFillings.Where(t => t.TankId == this.TankId && (t.SourceInvoiceLineId.HasValue || t.InvoiceLines.Any() || t.LevelStart > t.LevelEnd)).OrderByDescending(t => t.TransactionTimeEnd).ThenByDescending(t => t.TankFillingId).FirstOrDefault();
             TankSaleView lastSale = this.GetLastSale();// db.TankSaleViews.Where(t => t.TankId == this.TankId).OrderByDescending(t => t.TransactionTimeStamp).FirstOrDefault();
 
             if (lastSale != null)
@@ -4825,17 +4854,40 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
         public TankFilling CreateTankFilling(Guid invoiceLineId, Common.TankValues startParameters, Common.TankValues endParameters, DateTime dtStart)
         {
+            return CreateTankFilling(invoiceLineId, startParameters, endParameters, dtStart, false);
+        }
+
+        public TankFilling CreateTankFilling(Guid invoiceLineId, Common.TankValues startParameters, Common.TankValues endParameters, DateTime dtStart, bool groupedDelivery)
+        {
+            DatabaseModel db = DatabaseModel.GetContext(this) as DatabaseModel;
+            InvoiceLine line = db.InvoiceLines.FirstOrDefault(i => i.InvoiceLineId == invoiceLineId);
+            return CreateTankFilling(line, startParameters, endParameters, dtStart, groupedDelivery, false);
+        }
+
+        internal TankFilling CreateTankFilling(InvoiceLine il, Common.TankValues startParameters, Common.TankValues endParameters,
+            DateTime dtStart, bool groupedDelivery, bool extraction)
+        {
             DatabaseModel db = DatabaseModel.GetContext(this) as DatabaseModel;
             TankFilling tf = db.CreateEntity<TankFilling>();
             InvoiceLine il = db.InvoiceLines.Where(i => i.InvoiceLineId == invoiceLineId).FirstOrDefault();
             if (il != null)
             {
                 tf.FuelDensity = il.FuelDensity;
-                il.TankFillingId = tf.TankFillingId;
-                il.TankFilling = tf;
-                tf.InvoiceLines.Add(il);
-                tf.Volume = il.Volume;
-                tf.VolumeNormalized = il.VolumeNormalized;
+                if (groupedDelivery)
+                {
+                    if (!il.DeliveryGroupId.HasValue || il.FuelTypeId != this.FuelTypeId)
+                        throw new InvalidOperationException("Η γραμμή παραλαβής δεν αντιστοιχεί στη δεξαμενή.");
+                    tf.SourceInvoiceLineId = il.InvoiceLineId;
+                    tf.SourceInvoiceLine = il;
+                }
+                else
+                {
+                    il.TankFillingId = tf.TankFillingId;
+                    il.TankFilling = tf;
+                    tf.InvoiceLines.Add(il);
+                    tf.Volume = il.Volume;
+                    tf.VolumeNormalized = il.VolumeNormalized;
+                }
             }
             tf.TankId = this.TankId;
             tf.TankTemperatureEnd = endParameters.CurrentTemperatur;
@@ -4879,6 +4931,8 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
             }
             TankPrice newTankPrice = db.CreateEntity<TankPrice>();
 
+            if (extraction)
+                tf.FuelDensity = lastTankPrice.FuelDensity;
             decimal volumeStart = this.GetFillingVolume(db, tf.LevelStart);
             decimal volumeStartNormalized = this.FuelType.NormalizeVolume(volumeStart, tf.TankTemperatureStart, lastTankPrice.FuelDensity);
             decimal volumeEnd = this.GetFillingVolume(db, tf.LevelEnd);
@@ -4890,7 +4944,12 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
 
             newTankPrice.ChangeDate = DateTime.Now;
 
-            if (volumeEndNormalized == 0)
+            if (extraction && volumeEndNormalized > 0)
+            {
+                newTankPrice.Price = lastTankPrice.Price;
+                newTankPrice.FuelDensity = lastTankPrice.FuelDensity;
+            }
+            else if (volumeEndNormalized == 0)
             {
                 newTankPrice.Price = 0;
                 newTankPrice.FuelDensity = 0;

@@ -285,6 +285,9 @@
   <data name="SendLogActionEnum_SystemEvent" xml:space="preserve">
     <value>Συναγερμός</value>
   </data>
+  <data name="SendLogActionEnum_DeliveryGroup" xml:space="preserve">
+    <value>Παραλαβή δεξαμενών</value>
+  </data>
   <data name="SendLogActionEnum_TankFilling" xml:space="preserve">
     <value>Παραλαβή</value>
   </data>

@@ -5,6 +5,7 @@ using System.Text;
 using ASFuelControl.Communication;
 using ASFuelControl.Data.Implementation;
 using System.IO;
+using System.Data.SqlClient;
 using ASFuelControl.Logging;
 
 namespace ASFuelControl.Windows.Threads
@@ -16,7 +17,6 @@ namespace ASFuelControl.Windows.Threads
     {
         private const int TankCheckBatchSize = 20;
         private const int AlertBatchSize = 1;
-        private const int TankFillingBatchSize = 1;
         private const int SalesBatchSize = 5;
         private const int PriceBatchSize = 1;
         private const int BalanceBatchSize = 1;
@@ -318,168 +318,93 @@ namespace ASFuelControl.Windows.Threads
             return allStopped;
         }
 
-        private object CreateDeliveryNote(Data.TankFilling tankFilling)
+        private object CreateDeliveryNote(Data.TankFilling[] fillings, Data.InvoiceLine line, bool grouped)
         {
-            Data.InvoiceLine invoiceLine = tankFilling.InvoiceLines.FirstOrDefault();
-            if (invoiceLine != null && invoiceLine.Invoice.InvoiceTypeId == Data.Implementation.OptionHandler.Instance.GetGuidOption("DeliveryCheckInvoiceType", Guid.Empty))
+            var first = fillings[0];
+            if (!grouped && line != null)
             {
-                Communication.DeliveryNoteClass delivery = new Communication.DeliveryNoteClass();
-                delivery.FuelData = new List<Communication.DeliveryNoteFuelDataClass>();
-                delivery.Reservoirs = new List<Communication.DeliveryNoteReservoir>();
-                delivery.Document = new Communication.DeliveryNoteDocumentClass();
-                delivery.Document.Amdika = Data.Implementation.OptionHandler.Instance.GetOption("AMDIKA");
-                delivery.Document.DeliveryType = (Communication.Enums.DeliveryTypeEnum)invoiceLine.Invoice.InvoiceType.DeliveryType;
-
-
-                delivery.Document.DocumentDate = invoiceLine.Invoice.TransactionDate;
-                delivery.Document.DocumentType = invoiceLine.Invoice.InvoiceType.OfficialEnumerator;
-                delivery.Document.InvoiceNumber = invoiceLine.Invoice.Number;
-                delivery.Document.InvoiceSeries = invoiceLine.Invoice.Series;
-                if (invoiceLine.Invoice.Vehicle != null)
-                    delivery.Document.PlateNumber = invoiceLine.Invoice.Vehicle.PlateNumber;
-
-                if (invoiceLine.Invoice.Trader != null)
-                    delivery.Document.SupplyerTin = invoiceLine.Invoice.Trader.TaxRegistrationNumber;
-
-                Communication.DeliveryNoteFuelDataClass fuelData = new Communication.DeliveryNoteFuelDataClass();
-                fuelData.Density = invoiceLine.FuelDensity;
-                fuelData.Diff = tankFilling.VolumeRealNormalized - invoiceLine.VolumeNormalized;
-                fuelData.FuelType = (Communication.Enums.FuelTypeEnum)tankFilling.Tank.FuelType.EnumeratorValue;
-                fuelData.InvoicedVolume = invoiceLine.Volume;
-                fuelData.InvoicedVolumeNormalized = invoiceLine.VolumeNormalized;
-                fuelData.TemperatureLoaded = invoiceLine.Temperature;
-                fuelData.TotalVolume = tankFilling.VolumeReal;
-                fuelData.TotalVolumeNormalized = tankFilling.VolumeRealNormalized;
-                delivery.FuelData.Add(fuelData);
-                
-                Communication.DeliveryNoteReservoir reservoir = new Communication.DeliveryNoteReservoir();
-                reservoir.DateStart = tankFilling.TransactionTime;
-                reservoir.DateEnd = tankFilling.TransactionTimeEnd;
-                reservoir.FuelType = (Communication.Enums.FuelTypeEnum)tankFilling.Tank.FuelType.EnumeratorValue;
-                reservoir.LevelAfter = tankFilling.LevelEnd;
-                reservoir.LevelBefore = tankFilling.LevelStart;
-                reservoir.TankId = tankFilling.Tank.TankSerialNumber;
-                reservoir.TemperatureAfter = tankFilling.TankTemperatureEnd;
-                reservoir.TemperatureBefore = tankFilling.TankTemperatureStart;
-                reservoir.TimeEnd = tankFilling.TransactionTimeEnd;
-                reservoir.TimeStart = tankFilling.TransactionTime;
-                reservoir.VolumeAfter = tankFilling.Tank.GetTankVolume(tankFilling.LevelEnd);
-                reservoir.VolumeAfterNormalized = tankFilling.Tank.FuelType.NormalizeVolume(reservoir.VolumeAfter, reservoir.TemperatureAfter, tankFilling.Tank.CurrentDensity);
-                reservoir.VolumeBefore = tankFilling.Tank.GetTankVolume(tankFilling.LevelStart);
-                reservoir.VolumeBeforeNormalized = tankFilling.Tank.FuelType.NormalizeVolume(reservoir.VolumeBefore, reservoir.TemperatureBefore, tankFilling.Tank.PreviousDensity);
-                delivery.Reservoirs.Add(reservoir);
-                
-                return delivery;
+                var options = Data.Implementation.OptionHandler.Instance;
+                Guid deliveryCheckType = options.GetGuidOption("DeliveryCheckInvoiceType", Guid.Empty);
+                Guid literCheckType = options.GetGuidOption("LiterCheckInvoiceType", Guid.Empty);
+                if (line.Invoice.InvoiceTypeId != deliveryCheckType && line.Invoice.InvoiceTypeId == literCheckType)
+                {
+                    return new Communication.LiterCheckClass
+                    {
+                        Capacity = first.Volume,
+                        Capacity15 = first.VolumeNormalized,
+                        FuelType = (Communication.Enums.FuelTypeEnum)first.Tank.FuelType.EnumeratorValue,
+                        TransactionDate = first.TransactionTimeEnd,
+                        NozzleId = line.SalesTransaction.Nozzle.SerialNumber ?? "",
+                        TankSN = first.Tank.TankSerialNumber
+                    };
+                }
             }
-            else if (invoiceLine == null)
+
+            var document = new Communication.DeliveryNoteDocumentClass();
+            document.Amdika = Data.Implementation.OptionHandler.Instance.GetOption("AMDIKA");
+            var fuel = new Communication.DeliveryNoteFuelDataClass();
+            fuel.FuelType = (Communication.Enums.FuelTypeEnum)first.Tank.FuelType.EnumeratorValue;
+            if (line == null)
             {
-                Communication.DeliveryNoteClass delivery = new Communication.DeliveryNoteClass();
-                delivery.FuelData = new List<Communication.DeliveryNoteFuelDataClass>();
-                delivery.Reservoirs = new List<Communication.DeliveryNoteReservoir>();
-                delivery.Document = new Communication.DeliveryNoteDocumentClass();
-                delivery.Document.Amdika = Data.Implementation.OptionHandler.Instance.GetOption("AMDIKA");
-                delivery.Document.DeliveryType = 
-                    tankFilling.LevelStart < tankFilling.LevelEnd ? Communication.Enums.DeliveryTypeEnum.Delivery : Communication.Enums.DeliveryTypeEnum.Return;
-
-
-                delivery.Document.DocumentDate = tankFilling.TransactionTimeEnd;
-                //delivery.Document.DocumentType = invoiceLine.Invoice.InvoiceType.
-                delivery.Document.InvoiceNumber = 0;
-                delivery.Document.InvoiceSeries = "";// invoiceLine.Invoice.Series;
-
-                Communication.DeliveryNoteFuelDataClass fuelData = new Communication.DeliveryNoteFuelDataClass();
-                fuelData.Density = tankFilling.FuelDensity;
-
-                fuelData.FuelType = (Communication.Enums.FuelTypeEnum)tankFilling.Tank.FuelType.EnumeratorValue;
-                fuelData.InvoicedVolume = tankFilling.Volume;
-                fuelData.InvoicedVolumeNormalized = tankFilling.VolumeNormalized;
-                fuelData.TemperatureLoaded = 0;
-                fuelData.TotalVolume = tankFilling.VolumeReal;
-                fuelData.TotalVolumeNormalized = tankFilling.VolumeRealNormalized;
-                delivery.FuelData.Add(fuelData);
-                fuelData.Diff = fuelData.TotalVolumeNormalized - fuelData.InvoicedVolumeNormalized;
-
-                Communication.DeliveryNoteReservoir reservoir = new Communication.DeliveryNoteReservoir();
-                reservoir.DateStart = tankFilling.TransactionTime;
-                reservoir.DateEnd = tankFilling.TransactionTimeEnd;
-                reservoir.FuelType = (Communication.Enums.FuelTypeEnum)tankFilling.Tank.FuelType.EnumeratorValue;
-                reservoir.LevelAfter = tankFilling.LevelEnd;
-                reservoir.LevelBefore = tankFilling.LevelStart;
-                reservoir.TankId = tankFilling.Tank.TankSerialNumber;
-                reservoir.TemperatureAfter = tankFilling.TankTemperatureEnd;
-                reservoir.TemperatureBefore = tankFilling.TankTemperatureStart;
-                reservoir.TimeEnd = tankFilling.TransactionTimeEnd;
-                reservoir.TimeStart = tankFilling.TransactionTime;
-                reservoir.VolumeAfter = tankFilling.Tank.GetTankVolume(tankFilling.LevelEnd);
-                reservoir.VolumeAfterNormalized = tankFilling.Tank.FuelType.NormalizeVolume(reservoir.VolumeAfter, reservoir.TemperatureAfter, tankFilling.Tank.CurrentDensity);
-                reservoir.VolumeBefore = tankFilling.Tank.GetTankVolume(tankFilling.LevelStart);
-                reservoir.VolumeBeforeNormalized = tankFilling.Tank.FuelType.NormalizeVolume(reservoir.VolumeBefore, reservoir.TemperatureBefore, tankFilling.Tank.PreviousDensity);
-                delivery.Reservoirs.Add(reservoir);
-
-                return delivery;
-            }
-            else if (invoiceLine.Invoice.InvoiceTypeId == Data.Implementation.OptionHandler.Instance.GetGuidOption("LiterCheckInvoiceType", Guid.Empty))
-            {
-                Communication.LiterCheckClass literCheck = new Communication.LiterCheckClass();
-                literCheck.Capacity = tankFilling.Volume;
-                literCheck.Capacity15 = tankFilling.VolumeNormalized;
-                literCheck.FuelType = (Communication.Enums.FuelTypeEnum)tankFilling.Tank.FuelType.EnumeratorValue;
-                literCheck.TransactionDate = tankFilling.TransactionTimeEnd;
-                literCheck.NozzleId = invoiceLine.SalesTransaction.Nozzle.SerialNumber == null ? "" : invoiceLine.SalesTransaction.Nozzle.SerialNumber;
-                literCheck.TankSN = tankFilling.Tank.TankSerialNumber;
-                return literCheck;
+                document.DeliveryType = first.LevelStart < first.LevelEnd ? Communication.Enums.DeliveryTypeEnum.Delivery : Communication.Enums.DeliveryTypeEnum.Return;
+                document.DocumentDate = first.TransactionTimeEnd;
+                document.InvoiceSeries = "";
+                fuel.Density = first.FuelDensity;
+                fuel.InvoicedVolume = first.Volume;
+                fuel.InvoicedVolumeNormalized = first.VolumeNormalized;
             }
             else
             {
-                Communication.DeliveryNoteClass delivery = new Communication.DeliveryNoteClass();
-                delivery.FuelData = new List<Communication.DeliveryNoteFuelDataClass>();
-                delivery.Reservoirs = new List<Communication.DeliveryNoteReservoir>();
-                delivery.Document = new Communication.DeliveryNoteDocumentClass();
-                delivery.Document.Amdika = Data.Implementation.OptionHandler.Instance.GetOption("AMDIKA");
-                delivery.Document.DeliveryType = (Communication.Enums.DeliveryTypeEnum)invoiceLine.Invoice.InvoiceType.DeliveryType;
+                var invoice = line.Invoice;
+                document.DeliveryType = (Communication.Enums.DeliveryTypeEnum)invoice.InvoiceType.DeliveryType;
+                document.DocumentDate = invoice.TransactionDate;
+                document.DocumentType = invoice.InvoiceType.OfficialEnumerator;
+                document.InvoiceNumber = invoice.Number;
+                document.InvoiceSeries = invoice.Series;
+                if (invoice.Vehicle != null)
+                    document.PlateNumber = invoice.Vehicle.PlateNumber;
+                if (invoice.Trader != null)
+                    document.SupplyerTin = invoice.Trader.TaxRegistrationNumber;
 
-
-                delivery.Document.DocumentDate = invoiceLine.Invoice.TransactionDate;
-                delivery.Document.DocumentType = invoiceLine.Invoice.InvoiceType.OfficialEnumerator;
-                delivery.Document.InvoiceNumber = invoiceLine.Invoice.Number;
-                delivery.Document.InvoiceSeries = invoiceLine.Invoice.Series;
-                if (invoiceLine.Invoice.Vehicle != null)
-                    delivery.Document.PlateNumber = invoiceLine.Invoice.Vehicle.PlateNumber;
-
-                if (invoiceLine.Invoice.Trader != null)
-                    delivery.Document.SupplyerTin = invoiceLine.Invoice.Trader.TaxRegistrationNumber;
-
-                Communication.DeliveryNoteFuelDataClass fuelData = new Communication.DeliveryNoteFuelDataClass();
-                fuelData.Density = invoiceLine.FuelDensity;
-                fuelData.Diff = tankFilling.VolumeRealNormalized - invoiceLine.VolumeNormalized;
-                fuelData.FuelType = (Communication.Enums.FuelTypeEnum)tankFilling.Tank.FuelType.EnumeratorValue;
-                fuelData.InvoicedVolume = invoiceLine.Volume;
-                fuelData.InvoicedVolumeNormalized = invoiceLine.VolumeNormalized;
-                fuelData.TemperatureLoaded = invoiceLine.Temperature;
-                fuelData.TotalVolume = tankFilling.VolumeReal;
-                fuelData.TotalVolumeNormalized = tankFilling.VolumeRealNormalized;
-                delivery.FuelData.Add(fuelData);
-
-                Communication.DeliveryNoteReservoir reservoir = new Communication.DeliveryNoteReservoir();
-                reservoir.DateStart = tankFilling.TransactionTime;
-                reservoir.DateEnd = tankFilling.TransactionTimeEnd;
-                reservoir.FuelType = (Communication.Enums.FuelTypeEnum)tankFilling.Tank.FuelType.EnumeratorValue;
-                reservoir.LevelAfter = tankFilling.LevelEnd;
-                reservoir.LevelBefore = tankFilling.LevelStart;
-                reservoir.TankId = tankFilling.Tank.TankSerialNumber;
-                reservoir.TemperatureAfter = tankFilling.TankTemperatureEnd;
-                reservoir.TemperatureBefore = tankFilling.TankTemperatureStart;
-                reservoir.TimeEnd = tankFilling.TransactionTimeEnd;
-                reservoir.TimeStart = tankFilling.TransactionTime;
-                reservoir.VolumeAfter = tankFilling.Tank.GetTankVolume(tankFilling.LevelEnd);
-                reservoir.VolumeAfterNormalized = tankFilling.Tank.FuelType.NormalizeVolume(reservoir.VolumeAfter, reservoir.TemperatureAfter, tankFilling.Tank.CurrentDensity);
-                reservoir.VolumeBefore = tankFilling.Tank.GetTankVolume(tankFilling.LevelStart);
-                reservoir.VolumeBeforeNormalized = tankFilling.Tank.FuelType.NormalizeVolume(reservoir.VolumeBefore, reservoir.TemperatureBefore, tankFilling.Tank.PreviousDensity);
-                delivery.Reservoirs.Add(reservoir);
-
-                return delivery;
+                // Older groups may already have reported individual tanks.
+                bool legacyShare = first.SourceInvoiceLineId.HasValue && !grouped;
+                fuel.InvoicedVolume = legacyShare ? first.Volume : line.Volume;
+                fuel.InvoicedVolumeNormalized = legacyShare ? first.VolumeNormalized : line.VolumeNormalized;
+                fuel.Density = line.FuelDensity;
+                fuel.TemperatureLoaded = line.Temperature;
+                if (grouped)
+                    fuel.FuelType = (Communication.Enums.FuelTypeEnum)line.FuelType.EnumeratorValue;
             }
-            return null;
+
+            var reservoirs = new List<Communication.DeliveryNoteReservoir>();
+            foreach (var filling in fillings)
+            {
+                var tank = filling.Tank;
+                var reservoir = new Communication.DeliveryNoteReservoir();
+                reservoir.TankId = tank.TankSerialNumber;
+                reservoir.FuelType = fuel.FuelType;
+                reservoir.DateStart = reservoir.TimeStart = filling.TransactionTime;
+                reservoir.DateEnd = reservoir.TimeEnd = filling.TransactionTimeEnd;
+                reservoir.LevelBefore = filling.LevelStart;
+                reservoir.LevelAfter = filling.LevelEnd;
+                reservoir.TemperatureBefore = filling.TankTemperatureStart;
+                reservoir.TemperatureAfter = filling.TankTemperatureEnd;
+                reservoir.VolumeBefore = tank.GetTankVolume(filling.LevelStart);
+                reservoir.VolumeAfter = tank.GetTankVolume(filling.LevelEnd);
+                var fuelType = grouped ? line.FuelType : tank.FuelType;
+                reservoir.VolumeBeforeNormalized = fuelType.NormalizeVolume(reservoir.VolumeBefore, reservoir.TemperatureBefore, tank.PreviousDensity);
+                reservoir.VolumeAfterNormalized = fuelType.NormalizeVolume(reservoir.VolumeAfter, reservoir.TemperatureAfter, tank.CurrentDensity);
+                reservoirs.Add(reservoir);
+                fuel.TotalVolume += filling.VolumeReal;
+                fuel.TotalVolumeNormalized += filling.VolumeRealNormalized;
+            }
+            fuel.Diff = fuel.TotalVolumeNormalized - fuel.InvoicedVolumeNormalized;
+            return new Communication.DeliveryNoteClass
+            {
+                Document = document,
+                FuelData = new List<Communication.DeliveryNoteFuelDataClass> { fuel },
+                Reservoirs = reservoirs
+            };
         }
 
         private Communication.IncomeRecieptClass CreateSale(Data.SalesTransaction sale)
@@ -1001,6 +926,12 @@ namespace ASFuelControl.Windows.Threads
                         action = Common.Enumerators.SendLogActionEnum.SystemEvent;
                         identity = se.EventId.ToString();
                         break;
+                    case "InvoiceLine":
+                        var line = (Data.InvoiceLine)sendObject;
+                        desc = "Παραλαβή : " + line.Invoice.Series + " " + line.Invoice.Number;
+                        action = Common.Enumerators.SendLogActionEnum.DeliveryGroup;
+                        identity = line.InvoiceLineId.ToString();
+                        break;
                     case "TankFilling":
                         Data.TankFilling tf = sendObject as Data.TankFilling;
                         desc = "Παραλαβή : " + tf.Tank.Description + " " + tf.TransactionTimeEnd.ToString("dd/MM/yyyy HH:mm");
@@ -1379,81 +1310,101 @@ namespace ASFuelControl.Windows.Threads
             Communication.SendMethods sender)
         {
             DateTime submissionSearchStartDate = this.GetSubmissionSearchStartDate();
-            List<Data.TankFilling> tankFillings = database.TankFillings
-                .Where(tankFilling => !tankFilling.SentDateTime.HasValue &&
-                    tankFilling.TransactionTime >= submissionSearchStartDate &&
-                    tankFilling.InvoiceLines.Count > 0 &&
-                    !(tankFilling.Tank.FuelType.ExcludeFromBalance.HasValue &&
-                        tankFilling.Tank.FuelType.ExcludeFromBalance.Value))
-                .OrderBy(tankFilling => tankFilling.TransactionTimeEnd)
-                .Take(TankFillingBatchSize)
-                .ToList();
+            var candidate = database.TankFillings.Where(f => !f.SentDateTime.HasValue &&
+                f.TransactionTime >= submissionSearchStartDate &&
+                ((f.SourceInvoiceLineId.HasValue && (!f.SourceInvoiceLine.Invoice.InvoiceType.Printable || f.SourceInvoiceLine.Invoice.Number > 0)) ||
+                 (!f.SourceInvoiceLineId.HasValue && f.InvoiceLines.Count > 0)) &&
+                !(f.Tank.FuelType.ExcludeFromBalance.HasValue && f.Tank.FuelType.ExcludeFromBalance.Value))
+                .OrderBy(f => f.TransactionTimeEnd).ThenBy(f => f.TankFillingId)
+                .Select(f => new { f.TankFillingId, f.SourceInvoiceLineId }).FirstOrDefault();
+            if (candidate == null || !CanAttemptSubmission("TankFilling"))
+                return false;
 
-            foreach (Data.TankFilling tankFilling in tankFillings)
+            if (candidate.SourceInvoiceLineId.HasValue)
+                return SubmitDeliveryGroup(database, sender, candidate.SourceInvoiceLineId.Value);
+
+            var filling = database.TankFillings.Single(f => f.TankFillingId == candidate.TankFillingId);
+            var line = filling.GetDeliveryLine();
+            var single = new[] { filling };
+            SubmitTankNote(database, sender, single, line, false);
+            return true;
+        }
+
+        private bool SubmitDeliveryGroup(Data.DatabaseModel database, Communication.SendMethods sender, Guid lineId)
+        {
+            // Serialize workers across processes, then load the current group under the lock.
+            using (var connection = new SqlConnection(Properties.Settings.Default.DBConnection))
             {
-                if (!this.CanAttemptSubmission("TankFilling"))
+                connection.Open();
+                using (var transaction = connection.BeginTransaction())
+                using (var command = connection.CreateCommand())
                 {
-                    break;
-                }
+                    command.Transaction = transaction;
+                    command.CommandText = @"DECLARE @locked int;
+                        EXEC @locked = sys.sp_getapplock @Resource=@resource, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=0;
+                        IF @locked < 0 SELECT 0;
+                        ELSE SELECT CASE WHEN COUNT(*)=COUNT(m.ReturnedIdle) AND COUNT(*)=COUNT(f.TankFillingId)
+                             THEN COUNT(*) ELSE 0 END FROM dbo.DeliveryGroupTank m
+                             LEFT JOIN dbo.TankFilling f ON f.OperationId=m.OperationId AND f.TankId=m.TankId AND f.SourceInvoiceLineId=@line
+                             WHERE m.InvoiceLineId=@line OR m.ExtractionGroupId=@line";
+                    string resource = "FuelFlowDelivery:" + lineId;
+                    command.Parameters.AddWithValue("@resource", resource);
+                    command.Parameters.AddWithValue("@line", lineId);
+                    int expected = (int)command.ExecuteScalar();
+                    if (expected == 0)
+                        return false;
 
-                try
-                {
-                    if (tankFilling.Tank != null &&
-                        tankFilling.Tank.FuelType.ExcludeFromBalance.HasValue &&
-                        tankFilling.Tank.FuelType.ExcludeFromBalance.Value)
+                    var members = database.TankFillings.Where(f => f.SourceInvoiceLineId == lineId).OrderBy(f => f.Tank.TankNumber).ThenBy(f => f.TankId).ToArray();
+                    if (members.Length != expected)
+                        throw new InvalidOperationException("Delivery group membership differs from the saved tank fillings.");
+                    var pending = members.Where(f => !f.SentDateTime.HasValue).ToArray();
+                    if (pending.Length == 0)
+                        return false;
+                    var line = database.InvoiceLines.Single(l => l.InvoiceLineId == lineId);
+                    if (pending.Length == members.Length)
                     {
-                        continue;
-                    }
-                    if (tankFilling.InvoiceLines.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    object payload = this.CreateDeliveryNote(tankFilling);
-                    bool sent = this.SendObject(
-                        payload,
-                        "TankFilling",
-                        tankFilling.TankFillingId,
-                        sender);
-                    if (sent)
-                    {
-                        if (!sender.Simulation)
-                        {
-                            tankFilling.SentDateTime = DateTime.Now;
-                        }
-                        if (this.SubmissionSuccess != null)
-                        {
-                            EventArgs eventArgs = EventArgs.Empty;
-                            this.SubmissionSuccess(tankFilling, eventArgs);
-                        }
-                        this.LogSend(database, tankFilling, 1);
+                        SubmitTankNote(database, sender, members, line, true);
                     }
                     else
                     {
-                        if (this.SubmissionFailed != null)
-                        {
-                            EventArgs eventArgs = EventArgs.Empty;
-                            this.SubmissionFailed(tankFilling, eventArgs);
-                        }
-                        this.LogSend(database, tankFilling, 0);
+                        // A previous application version submitted/suppressed part of this group.
+                        // Finish its individual notes without reporting any of those litres twice.
+                        var remainder = new[] { pending[0] };
+                        SubmitTankNote(database, sender, remainder, line, false);
                     }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Instance.LogToFile("CheckForSend:TankFilling", ex);
-                    string serializedFilling = database.SerializeEntity(tankFilling);
-                    Logger.Instance.LogToFile(
-                        "CheckForSend:TankFilling::Object",
-                        serializedFilling);
+                    transaction.Commit();
+                    return true;
                 }
             }
+        }
 
-            bool tankFillingsFound = tankFillings.Count > 0;
-            if (tankFillingsFound)
+        private void SubmitTankNote(Data.DatabaseModel database, Communication.SendMethods sender,
+            Data.TankFilling[] fillings, Data.InvoiceLine line, bool grouped)
+        {
+            var representative = fillings[0];
+            Guid identity = grouped ? line.InvoiceLineId : representative.TankFillingId;
+            string auditType = grouped ? (sender.Simulation ? "DeliveryGroupSimulation" : "DeliveryGroup") : "TankFilling";
+            // Recover a recorded acceptance if the process stopped before the local sent flags committed.
+            DateTime? accepted = grouped && !sender.Simulation ? submissionAudit.GetDeliveryGroupAcceptance(identity) : null;
+            bool sent = accepted.HasValue;
+            if (!sent)
             {
+                object payload = CreateDeliveryNote(fillings, line, grouped);
+                sent = SendObject(payload, "TankFilling", identity, sender, auditType);
+            }
+            if (sent && !sender.Simulation)
+            {
+                DateTime sentTime = accepted ?? DateTime.Now;
+                foreach (var member in fillings)
+                    member.SentDateTime = sentTime;
+                database.PropagateSaveFailures = true;
                 database.SaveChanges();
             }
-            return tankFillingsFound;
+            object logEntity = grouped ? (object)line : representative;
+            LogSend(database, logEntity, sent ? 1 : 0);
+            var notification = sent ? SubmissionSuccess : SubmissionFailed;
+            if (notification != null)
+                notification(representative, EventArgs.Empty);
         }
 
         private bool CheckForFuelTypePrices(
@@ -1724,7 +1675,7 @@ namespace ASFuelControl.Windows.Threads
         /// </summary>
         /// <param name="obj"></param>
         /// <returns></returns>
-        private bool SendObject(object obj, string entityType, Guid entityId, Communication.SendMethods sender)
+        private bool SendObject(object obj, string entityType, Guid entityId, Communication.SendMethods sender, string auditEntityType = null)
         {
             if (!CanAttemptSubmission(entityType))
                 return false;
@@ -1736,7 +1687,7 @@ namespace ASFuelControl.Windows.Threads
                 sender,
                 out attempted,
                 auditContext,
-                request => BeginSubmissionAudit(auditContext, entityType, entityId, request));
+                request => BeginSubmissionAudit(auditContext, auditEntityType ?? entityType, entityId, request));
             if (attempted)
                 RecordSubmissionResult(entityType, succeeded);
             FinishSubmissionAudit(auditContext, entityType, succeeded);

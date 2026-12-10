@@ -322,6 +322,9 @@
     <Compile Include="UI\Controls\TankControl.Designer.cs">
       <DependentUpon>TankControl.cs</DependentUpon>
     </Compile>
+    <Compile Include="UI\Controls\BalancedChoicePanel.cs">
+      <SubType>Component</SubType>
+    </Compile>
     <Compile Include="UI\Controls\TankControlSmall.cs">
       <SubType>UserControl</SubType>
     </Compile>
@@ -381,6 +384,13 @@
     </Compile>
     <Compile Include="UI\Forms\DeliveryForm.Designer.cs">
       <DependentUpon>DeliveryForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="UI\Forms\DeliveryWizardButtons.cs" />
+    <Compile Include="UI\Forms\ExtractionDocumentPage.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="UI\Forms\DeliveryConfirmation.cs">
+      <SubType>UserControl</SubType>
     </Compile>
     <Compile Include="UI\Forms\DeviceSettingForm.cs">
       <SubType>Form</SubType>
@@ -1723,6 +1733,8 @@
     <Content Include="DBScripts\UpdateDatabase70.sql" />
     <Content Include="DBScripts\UpdateDatabase71.sql" />
     <Content Include="DBScripts\UpdateDatabase72.sql" />
+    <Content Include="DBScripts\UpdateDatabase73.sql" />
+    <Content Include="DBScripts\UpdateDatabase74.sql" />
     <Content Include="DBScripts\UpdateDatabase6.sql" />
     <Content Include="DBScripts\UpdateDatabase7.sql" />
     <Content Include="DBScripts\UpdateDatabase8.sql" />

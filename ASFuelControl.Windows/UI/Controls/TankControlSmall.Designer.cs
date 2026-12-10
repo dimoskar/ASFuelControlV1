@@ -28,62 +28,93 @@
         /// </summary>
         private void InitializeComponent()
         {
-            this.radToggleButton1 = new Telerik.WinControls.UI.RadToggleButton();
-            this.radLabel1 = new Telerik.WinControls.UI.RadLabel();
-            this.radLabel2 = new Telerik.WinControls.UI.RadLabel();
-            ((System.ComponentModel.ISupportInitialize)(this.radToggleButton1)).BeginInit();
-            ((System.ComponentModel.ISupportInitialize)(this.radLabel1)).BeginInit();
-            ((System.ComponentModel.ISupportInitialize)(this.radLabel2)).BeginInit();
+            this.titleRow = new System.Windows.Forms.Panel();
+            this.tankIcon = new System.Windows.Forms.PictureBox();
+            this.selectTank = new System.Windows.Forms.CheckBox();
+            this.fuelLabel = new System.Windows.Forms.Label();
+            this.separator = new System.Windows.Forms.Panel();
+            this.spaceCaption = new System.Windows.Forms.Label();
+            this.quantityRow = new System.Windows.Forms.FlowLayoutPanel();
+            this.spaceLabel = new System.Windows.Forms.Label();
+            this.unitLabel = new System.Windows.Forms.Label();
+            this.statusRow = new System.Windows.Forms.FlowLayoutPanel();
+            this.statusLabel = new System.Windows.Forms.Label();
             this.SuspendLayout();
-            // 
-            // radToggleButton1
-            // 
-            this.radToggleButton1.Image = global::ASFuelControl.Windows.Properties.Resources.Tank_48;
-            this.radToggleButton1.ImageAlignment = System.Drawing.ContentAlignment.MiddleCenter;
-            this.radToggleButton1.Location = new System.Drawing.Point(3, 3);
-            this.radToggleButton1.Name = "radToggleButton1";
-            this.radToggleButton1.Size = new System.Drawing.Size(64, 64);
-            this.radToggleButton1.TabIndex = 0;
-            // 
-            // radLabel1
-            // 
-            this.radLabel1.Font = new System.Drawing.Font("Segoe UI", 14.25F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(161)));
-            this.radLabel1.Location = new System.Drawing.Point(74, 4);
-            this.radLabel1.Name = "radLabel1";
-            this.radLabel1.Size = new System.Drawing.Size(93, 30);
-            this.radLabel1.TabIndex = 1;
-            this.radLabel1.Text = "radLabel1";
-            // 
-            // radLabel2
-            // 
-            this.radLabel2.Font = new System.Drawing.Font("Segoe UI", 14.25F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(161)));
-            this.radLabel2.Location = new System.Drawing.Point(74, 37);
-            this.radLabel2.Name = "radLabel2";
-            this.radLabel2.Size = new System.Drawing.Size(93, 30);
-            this.radLabel2.TabIndex = 2;
-            this.radLabel2.Text = "radLabel2";
-            // 
-            // TankControlSmall
-            // 
+            this.titleRow.Dock = System.Windows.Forms.DockStyle.Top;
+            this.titleRow.Height = 28;
+            this.tankIcon.Image = Properties.Resources.Tank_48;
+            this.tankIcon.SizeMode = System.Windows.Forms.PictureBoxSizeMode.Zoom;
+            this.tankIcon.Dock = System.Windows.Forms.DockStyle.Left;
+            this.tankIcon.Width = 22;
+            this.tankIcon.TabStop = false;
+            this.selectTank.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.selectTank.CheckAlign = System.Drawing.ContentAlignment.MiddleRight;
+            this.selectTank.Padding = new System.Windows.Forms.Padding(5, 0, 0, 0);
+            this.selectTank.Font = TitleFont;
+            this.titleRow.Controls.Add(this.selectTank);
+            this.titleRow.Controls.Add(this.tankIcon);
+            this.fuelLabel.Dock = System.Windows.Forms.DockStyle.Top;
+            this.fuelLabel.Height = 25;
+            this.fuelLabel.AutoEllipsis = true;
+            this.fuelLabel.ForeColor = Muted;
+            this.fuelLabel.Font = BodyFont;
+            this.separator.Dock = System.Windows.Forms.DockStyle.Top;
+            this.separator.Height = 1;
+            this.separator.BackColor = Edge;
+            this.spaceCaption.Dock = System.Windows.Forms.DockStyle.Top;
+            this.spaceCaption.Height = 24;
+            this.spaceCaption.TextAlign = System.Drawing.ContentAlignment.BottomLeft;
+            this.spaceCaption.Text = "Διαθέσιμος χώρος";
+            this.spaceCaption.ForeColor = Muted;
+            this.spaceCaption.Font = BodyFont;
+            this.quantityRow.Dock = System.Windows.Forms.DockStyle.Top;
+            this.quantityRow.Height = 39;
+            this.quantityRow.WrapContents = false;
+            this.spaceLabel.Font = QuantityFont;
+            this.spaceLabel.Margin = System.Windows.Forms.Padding.Empty;
+            this.spaceLabel.AutoSize = true;
+            this.unitLabel.Text = "L";
+            this.unitLabel.Font = BodyFont;
+            this.unitLabel.ForeColor = Muted;
+            this.unitLabel.AutoSize = true;
+            this.unitLabel.Margin = new System.Windows.Forms.Padding(3, 13, 0, 0);
+            this.quantityRow.Controls.Add(this.spaceLabel);
+            this.quantityRow.Controls.Add(this.unitLabel);
+            this.statusRow.Dock = System.Windows.Forms.DockStyle.Top;
+            this.statusRow.Height = 27;
+            this.statusLabel.Font = BodyFont;
+            this.statusLabel.AutoSize = true;
+            this.statusLabel.Margin = System.Windows.Forms.Padding.Empty;
+            this.statusLabel.Padding = new System.Windows.Forms.Padding(6, 2, 6, 2);
+            this.statusRow.Controls.Add(this.statusLabel);
             this.AutoScaleDimensions = new System.Drawing.SizeF(6F, 13F);
             this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
-            this.Controls.Add(this.radLabel2);
-            this.Controls.Add(this.radLabel1);
-            this.Controls.Add(this.radToggleButton1);
-            this.Name = "TankControlSmall";
-            this.Size = new System.Drawing.Size(427, 71);
-            ((System.ComponentModel.ISupportInitialize)(this.radToggleButton1)).EndInit();
-            ((System.ComponentModel.ISupportInitialize)(this.radLabel1)).EndInit();
-            ((System.ComponentModel.ISupportInitialize)(this.radLabel2)).EndInit();
+            this.BackColor = System.Drawing.Color.White;
+            this.ForeColor = Ink;
+            this.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.Padding = new System.Windows.Forms.Padding(14, 11, 14, 10);
+            this.Controls.Add(this.statusRow);
+            this.Controls.Add(this.quantityRow);
+            this.Controls.Add(this.spaceCaption);
+            this.Controls.Add(this.separator);
+            this.Controls.Add(this.fuelLabel);
+            this.Controls.Add(this.titleRow);
+            this.Size = new System.Drawing.Size(247, 182);
             this.ResumeLayout(false);
-            this.PerformLayout();
-
         }
 
         #endregion
 
-        private Telerik.WinControls.UI.RadToggleButton radToggleButton1;
-        private Telerik.WinControls.UI.RadLabel radLabel1;
-        private Telerik.WinControls.UI.RadLabel radLabel2;
+        private System.Windows.Forms.CheckBox selectTank;
+        private System.Windows.Forms.Label fuelLabel;
+        private System.Windows.Forms.Label spaceLabel;
+        private System.Windows.Forms.Panel titleRow;
+        private System.Windows.Forms.PictureBox tankIcon;
+        private System.Windows.Forms.Panel separator;
+        private System.Windows.Forms.Label spaceCaption;
+        private System.Windows.Forms.FlowLayoutPanel quantityRow;
+        private System.Windows.Forms.Label unitLabel;
+        private System.Windows.Forms.FlowLayoutPanel statusRow;
+        private System.Windows.Forms.Label statusLabel;
     }
 }

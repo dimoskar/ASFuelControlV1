@@ -67,6 +67,7 @@
     <Compile Include="EntityBase.cs" />
     <Compile Include="Implementation\DatabaseModel.cs" />
     <Compile Include="Implementation\TankFillingRecovery.cs" />
+    <Compile Include="Implementation\DeliveryGroup.cs" />
     <Compile Include="Implementation\Datasources.cs" />
     <Compile Include="Implementation\EntityFactory.cs" />
     <Compile Include="Implementation\ErrorInfo.cs" />
