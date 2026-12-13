@@ -84,6 +84,7 @@ namespace ASFuelControl.Windows.UI.SettingForms
             sharedFontSize = thermalFields.Row("Μέγεθος γραμμάτων",Number((decimal)p.FontSize,6,20));
             thermalFields.Note("Πώληση αντλίας: εκτυπωτής αντλίας → εφεδρικός θερμικός → προεπιλεγμένος Windows.\r\n" +
                 "Άλλο θερμικό: εκτυπωτής τύπου → εφεδρικός θερμικός → προεπιλεγμένος Windows.");
+            AddThermalAlignmentPage(tabs, p.ThermalPrinterName);
 
             sharedPrintBalances = reportFields.Row("Εκτύπωση Ισοζυγίων / Παραλαβών",new RadCheckBox {
                 IsChecked = optionHandler.GetBoolOption("PrintBalancelsOnPrinter",false) });
@@ -95,6 +96,87 @@ namespace ASFuelControl.Windows.UI.SettingForms
                 "Οι παραπάνω επιλογές ελέγχουν μόνο τη φυσική εκτύπωση σε χαρτί.");
             save.Click += (s,e) => SaveSharedPrinter();
         }
+        private void AddThermalAlignmentPage(RadPageView tabs, string preferredQueue)
+        {
+            var tab = new RadPageViewPage { Text = "Ευθυγράμμιση" };
+            tabs.Pages.Add(tab);
+            var fields = new InvoicingFields("Ευθυγράμμιση θερμικού εκτυπωτή");
+            tab.Controls.Add(fields.Group);
+            var queues = new RadDropDownList { DropDownStyle = RadDropDownStyle.DropDownList };
+            var windowsPrinter = new System.Drawing.Printing.PrinterSettings();
+            string initialQueue = string.IsNullOrWhiteSpace(preferredQueue) ? windowsPrinter.PrinterName : preferredQueue;
+            int selected = 0;
+            foreach (string printer in System.Drawing.Printing.PrinterSettings.InstalledPrinters)
+            {
+                queues.Items.Add(printer);
+                if (string.Equals(printer, initialQueue, StringComparison.OrdinalIgnoreCase))
+                    selected = queues.Items.Count - 1;
+            }
+            fields.Row("Εκτυπωτής Windows", queues);
+            var offset = new RadSpinEditor { Minimum = -20m, Maximum = 20m, Increment = 0.1m, DecimalPlaces = 1 };
+            fields.Row("Οριζόντια μετατόπιση (mm)", offset);
+            fields.Note("Αρνητική τιμή προς τα αριστερά, θετική προς τα δεξιά.\r\nΣτη δοκιμή πρέπει να φαίνονται και οι τρεις χαραγές.");
+            var print = new RadButton { Text = "Μη φορολογική δοκιμή" };
+            var save = new RadButton { Text = "Αποθήκευση μετατόπισης" };
+            fields.Row("Δοκιμή τρέχουσας τιμής", print);
+            fields.Row("Για τον επιλεγμένο εκτυπωτή", save);
+            bool available = queues.Items.Count > 0;
+            print.Enabled = save.Enabled = offset.Enabled = available;
+            if (available)
+            {
+                queues.SelectedIndex = selected;
+                LoadSelection();
+            }
+            queues.SelectedIndexChanged += QueueChanged;
+            print.Click += PrintSample;
+            save.Click += SaveSelection;
+
+            void LoadSelection()
+            {
+                string printer = queues.SelectedItem.Text;
+                offset.Value = ThermalPrinterAlignment.LoadOffset(printer);
+            }
+
+            void QueueChanged(object sender, Telerik.WinControls.UI.Data.PositionChangedEventArgs args)
+            {
+                if (queues.SelectedItem != null)
+                    LoadSelection();
+            }
+
+            void PrintSample(object sender, EventArgs args)
+            {
+                try
+                {
+                    var profile = new SharedPrinterProfile
+                    {
+                        PrinterName = queues.SelectedItem.Text,
+                        ThermalDpi = (int)sharedThermalDpi.Value,
+                        WidthHundredths = ToHundredthsOfInch(sharedPaperWidth.Value),
+                        HeightHundredths = ToHundredthsOfInch(sharedPaperHeight.Value)
+                    };
+                    ThermalPrinterAlignment.PrintCalibration(profile, offset.Value);
+                }
+                catch (Exception ex)
+                {
+                    RadMessageBox.Show(ex.Message, "Δοκιμή εκτύπωσης", MessageBoxButtons.OK, RadMessageIcon.Error);
+                }
+            }
+
+            void SaveSelection(object sender, EventArgs args)
+            {
+                try
+                {
+                    string printer = queues.SelectedItem.Text;
+                    ThermalPrinterAlignment.SaveOffset(printer, offset.Value);
+                    RadMessageBox.Show("Αποθηκεύτηκε η μετατόπιση για " + printer, "Ευθυγράμμιση");
+                }
+                catch (Exception ex)
+                {
+                    RadMessageBox.Show(ex.Message, "Ευθυγράμμιση", MessageBoxButtons.OK, RadMessageIcon.Error);
+                }
+            }
+        }
+
         private static RadSpinEditor Number(decimal value,decimal min,decimal max)
             => new RadSpinEditor { Minimum = min, Maximum = max, Value = Math.Max(min,Math.Min(max,value)) };
 

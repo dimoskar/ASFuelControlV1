@@ -21,6 +21,11 @@ internal static partial class Program
     static int passed, failed;
     static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--thermal-alignment")
+        {
+            Test("thermal positioning and non-fiscal calibration marks", CheckThermalAlignment);
+            return failed == 0 ? 0 : 1;
+        }
         if (args.Length == 5) return RolloutChild(args);
         if (args.Length != 1 || !Regex.IsMatch(args[0], "^ASFC_InvoicingStep8_[0-9a-f]{32}$")) throw new ArgumentException("Private test instance required.");
         string name = "ASFC_Step8_" + Guid.NewGuid().ToString("N");

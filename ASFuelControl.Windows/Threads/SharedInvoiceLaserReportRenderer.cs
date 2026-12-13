@@ -286,6 +286,13 @@ namespace ASFuelControl.Windows.Threads
             ConfigurePaper(report,profile);
             AddFiscalFooter(report, fiscalFooter);
 
+            byte[][] pages = RenderPageImages(report, profile, profile.Thermal);
+            string serializedPages = JsonConvert.SerializeObject(pages);
+            return Encoding.UTF8.GetBytes(serializedPages);
+        }
+
+        internal static byte[][] RenderPageImages(Telerik.Reporting.Report report, SharedPrinterProfile profile, bool addThermalInset)
+        {
             var source = new InstanceReportSource { ReportDocument = report };
             int horizontalDpi = profile.Thermal ? profile.ThermalDpi : 150;
             int verticalDpi = profile.Thermal ? profile.ThermalDpi : 150;
@@ -301,9 +308,8 @@ namespace ASFuelControl.Windows.Threads
             if (result.DocumentBytes == null || result.DocumentBytes.Length == 0)
                 throw new InvalidOperationException("The invoice report produced no printable pages.");
 
-            var pages = ConvertTiffToPngPages(result.DocumentBytes,
-                profile.Thermal);
-            return Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(pages));
+            var pages = ConvertTiffToPngPages(result.DocumentBytes, addThermalInset);
+            return pages.ToArray();
         }
 
         private static void ConfigurePaper(Telerik.Reporting.Report report, SharedPrinterProfile profile)

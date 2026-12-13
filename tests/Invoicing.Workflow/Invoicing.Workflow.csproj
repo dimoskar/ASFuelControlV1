@@ -16,6 +16,7 @@
     <Reference Include="Telerik.OpenAccess.40.Extensions"><HintPath>..\..\packages\Telerik.DataAccess.Core.2018.0.1127.1\lib\net40\Telerik.OpenAccess.40.Extensions.dll</HintPath><Private>true</Private></Reference>
     <Reference Include="Telerik.OpenAccess.Runtime"><HintPath>..\..\packages\Telerik.DataAccess.Core.2018.0.1127.1\lib\net40\Telerik.OpenAccess.Runtime.dll</HintPath><Private>true</Private></Reference>
     <Compile Include="..\..\ASFuelControl.Windows\Threads\SharedInvoicePrinting.cs"><Link>SharedInvoicePrinting.cs</Link></Compile>
+    <Compile Include="..\..\ASFuelControl.Windows\Threads\ThermalPrinterAlignment.cs"><Link>ThermalPrinterAlignment.cs</Link></Compile>
     <Compile Include="..\..\ASFuelControl.Windows\Threads\SharedInvoiceConfiguration.cs"><Link>SharedInvoiceConfiguration.cs</Link></Compile>
     <Compile Include="ConfigurationTests.cs" />
     <Compile Include="ConnectionTests.cs" />
