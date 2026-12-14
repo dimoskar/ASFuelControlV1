@@ -707,6 +707,7 @@ internal static partial class Program
             Equal(8f,safeThermal.X); Equal(299f,safeThermal.Width); Equal(1100f,safeThermal.Height);
             Equal(portrait,SharedInvoicePrinting.ApplyThermalSafetyInset(portrait,false));
         });
+        Test("thermal alignment centers at native size and offsets in physical millimetres", CheckThermalAlignment);
         Test("thermal spool paper uses the fixed configured height", () => {
             byte[] bytes;
             using (var bitmap = new System.Drawing.Bitmap(300,600))
@@ -1853,6 +1854,46 @@ internal static partial class Program
         // Heating-store fixtures add their own full InvoiceLine shape later.
         Execute(connection,"ALTER TABLE dbo.InvoiceLine DROP COLUMN SaleTransactionId;");
     }
+    static void CheckThermalAlignment()
+    {
+        var full = new System.Drawing.RectangleF(0, 0, 315, 600);
+        var left = new System.Drawing.RectangleF(0, 0, 283, 600);
+        var centered = new System.Drawing.RectangleF(16, 0, 283, 600);
+        float fullX = ThermalPrinterAlignment.CenteredLeft(full, 315, 0m);
+        float leftX = ThermalPrinterAlignment.CenteredLeft(left, 315, 0m);
+        float centeredX = ThermalPrinterAlignment.CenteredLeft(centered, 315, 0m);
+        float corrected = ThermalPrinterAlignment.CenteredLeft(left, 315, -2.54m);
+        Equal(0F, fullX);
+        Equal(-16F, leftX);
+        Equal(0F, centeredX);
+        Equal(-26F, corrected);
+        string firstKey = ThermalPrinterAlignment.OffsetKey(" POS 1 ");
+        string sameKey = ThermalPrinterAlignment.OffsetKey("pos 1");
+        string secondKey = ThermalPrinterAlignment.OffsetKey("POS 2");
+        Equal(firstKey, sameKey);
+        Check(firstKey != secondKey, "Each queue must retain its own correction");
+        var profile = new SharedPrinterProfile();
+        byte[] sample = ThermalPrinterAlignment.RenderCalibration(profile, 1.5m);
+        using (var stream = new System.IO.MemoryStream(sample))
+        using (var image = new System.Drawing.Bitmap(stream))
+        {
+            double dpi = image.HorizontalResolution;
+            Check(Math.Abs(dpi - 203) < 0.1, "The calibration image must preserve the printer DPI");
+            int y = (int)Math.Round(24D * dpi / 25.4D);
+            foreach (double offset in new[] { -36D, 0D, 36D })
+            {
+                int x = (int)Math.Round(image.Width / 2D + offset * dpi / 25.4D);
+                bool mark = false;
+                for (int column = x - 1; column <= x + 1; column++)
+                {
+                    var color = image.GetPixel(column, y);
+                    mark |= color.R < 100;
+                }
+                Check(mark, "The calibration strip must mark both limits and the center of the 72 mm body");
+            }
+        }
+    }
+
     static void PrinterFallbackTests()
     {
         var installed = new[] { "Type thermal","Thermal fallback","Installation default","Windows default" };

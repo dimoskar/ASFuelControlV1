@@ -790,10 +790,25 @@ namespace ASFuelControl.Windows.Threads
                     }
 
                     var printerSettings = new System.Drawing.Printing.PrinterSettings { Copies = 1 };
-                    SetPrinter(printerSettings,invoice);
-                    if (!string.IsNullOrWhiteSpace(selectedPrinter))
+                    if (string.IsNullOrWhiteSpace(selectedPrinter))
+                        SetPrinter(printerSettings,invoice);
+                    else
                         printerSettings.PrinterName = selectedPrinter.Trim();
-                    PrintReport(report,printerSettings);
+                    if (!printerSettings.IsValid)
+                        throw new InvalidOperationException(SharedInvoicePrinting.MissingPrinterMessage);
+                    // SetSupplyNumber sets both narrow report dimensions in millimetres.
+                    var size = report.PageSettings.PaperSize;
+                    int driverDpi = printerSettings.DefaultPageSettings.PrinterResolution.X;
+                    var profile = new SharedPrinterProfile
+                    {
+                        PrinterName = printerSettings.PrinterName,
+                        WidthHundredths = (int)Math.Round(size.Width.Value / 0.254D),
+                        HeightHundredths = (int)Math.Round(size.Height.Value / 0.254D),
+                        ThermalDpi = driverDpi >= 100 && driverDpi <= 600 ? driverDpi : 203
+                    };
+                    decimal offsetMm = ThermalPrinterAlignment.LoadOffset(profile.PrinterName);
+                    byte[][] pages = SharedInvoiceLaserReportRenderer.RenderPageImages(report, profile, false);
+                    SharedInvoicePrinting.PrintPages(profile, SharedInvoicePrinting.Format, pages, "Thermal invoice", offsetMm);
                 }
             }
         }

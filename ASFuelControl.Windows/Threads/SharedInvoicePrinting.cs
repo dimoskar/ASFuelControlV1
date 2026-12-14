@@ -306,8 +306,10 @@ namespace ASFuelControl.Windows.Threads
             {
                 var sourceBounds = new Rectangle(0, 0, source.Width,
                     source.Height);
-                return source.Clone(sourceBounds,
+                var copy = source.Clone(sourceBounds,
                     PixelFormat.Format24bppRgb);
+                copy.SetResolution(source.HorizontalResolution, source.VerticalResolution);
+                return copy;
             }
 
             int availableWidth = source.Width - horizontalInsetPixels * 2;
@@ -432,25 +434,42 @@ namespace ASFuelControl.Windows.Threads
         {
             var p = ResolveProfile(JsonConvert.DeserializeObject<SharedPrinterProfile>(destination),installationDefault());
             var pages = JsonConvert.DeserializeObject<byte[][]>(Encoding.UTF8.GetString(document));
+            decimal offsetMm = p.Thermal ? ThermalPrinterAlignment.LoadOffset(p.PrinterName) : 0m;
+            string documentName = "Fiscal-" + jobId.ToString("N");
+            return PrintPages(p, format, pages, documentName, offsetMm);
+        }
+
+        internal static string PrintPages(SharedPrinterProfile p, string format, byte[][] pages, string documentName, decimal offsetMm)
+        {
             int index = 0;
             using (var job = new PrintDocument())
             {
-                job.DocumentName = "Fiscal-" + jobId.ToString("N");
+                job.DocumentName = documentName;
                 job.PrinterSettings.PrinterName = p.PrinterName; job.PrinterSettings.Copies = p.Copies;
+                if (!job.PrinterSettings.IsValid)
+                    throw new InvalidOperationException(MissingPrinterMessage);
                 bool landscape = !p.Thermal && p.NonThermalPaperSize == "A5";
                 var papers = p.Thermal
                     ? pages.Select(page => ResolveRenderedThermalPaperSize(p,page)).ToArray()
                     : Enumerable.Repeat(ResolvePaperSize(p,job.PrinterSettings.PaperSizes.Cast<PaperSize>()),pages.Length).ToArray();
                 ApplyPageSettings(job.DefaultPageSettings,papers[0],landscape);
-                job.QueryPageSettings += (sender,args) => ApplyPageSettings(args.PageSettings,
-                    papers[Math.Min(index,papers.Length - 1)],landscape);
+                job.QueryPageSettings += ConfigurePage;
                 job.PrintController = new StandardPrintController();
-                job.PrintPage += (sender, args) => {
+                job.PrintPage += DrawPage;
+
+                void ConfigurePage(object sender, QueryPageSettingsEventArgs args)
+                {
+                    int pageIndex = Math.Min(index, papers.Length - 1);
+                    ApplyPageSettings(args.PageSettings, papers[pageIndex], landscape);
+                }
+
+                void DrawPage(object sender, PrintPageEventArgs args)
+                {
                     using (var stream = new MemoryStream(pages[index++]))
                     using (var image = Image.FromStream(stream))
                     {
                         var reportedArea = args.PageSettings.PrintableArea;
-                        var area = NormalizePrintableArea(reportedArea,
+                        var area = p.Thermal ? reportedArea : NormalizePrintableArea(reportedArea,
                             image.Width, image.Height);
                         bool swapped = area.Width == reportedArea.Height && area.Height == reportedArea.Width &&
                             (reportedArea.Width != reportedArea.Height);
@@ -479,7 +498,8 @@ namespace ASFuelControl.Windows.Threads
                                 horizontalResolution;
                             float physicalHeight = image.Height * 100F /
                                 verticalResolution;
-                            var thermalPageBounds = new RectangleF(0F, 0F,
+                            float left = ThermalPrinterAlignment.CenteredLeft(area, physicalWidth, offsetMm);
+                            var thermalPageBounds = new RectangleF(left, 0F,
                                 physicalWidth, physicalHeight);
                             var source = new RectangleF(0F, 0F, image.Width,
                                 image.Height);
@@ -497,12 +517,13 @@ namespace ASFuelControl.Windows.Threads
                             float scale = Math.Min(horizontalScale, verticalScale);
                             float renderedWidth = image.Width * scale;
                             float renderedHeight = image.Height * scale;
-                            args.Graphics.DrawImage(image, area.X, area.Y,
+                            float left = p.Thermal ? ThermalPrinterAlignment.CenteredLeft(area, renderedWidth, offsetMm) : area.X;
+                            args.Graphics.DrawImage(image, left, area.Y,
                                 renderedWidth, renderedHeight);
                         }
                     }
                     args.HasMorePages = index < pages.Length;
-                };
+                }
                 job.Print();
                 return "Windows spool handoff: " + job.DocumentName + "; printer: " + p.PrinterName +
                     "; paper: " + papers[0].PaperName + " " + papers[0].Width + "x" + papers[0].Height +

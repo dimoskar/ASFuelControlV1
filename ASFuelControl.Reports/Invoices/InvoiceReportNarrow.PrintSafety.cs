@@ -1,8 +1,13 @@
+using System.Collections;
+using Telerik.Reporting;
+using Telerik.Reporting.Drawing;
+
 namespace ASFuelControl.Reports.Invoices
 {
     public partial class InvoiceReportNarrow
     {
         private const double SharedFooterQrStartCm = 4.1677079200744629D;
+        private const double ThermalContentWidthMm = 72D;
         private bool thermalPrintSafetyApplied;
         private bool thermalFooterFlowsAfterDetails;
         private bool thermalDateFlowsBeforeColumns;
@@ -31,9 +36,7 @@ namespace ASFuelControl.Reports.Invoices
         }
 
         /// <summary>
-        /// Uses the full safe width of an 80 mm roll with one balanced hardware
-        /// margin. The old recursive item shift moved nested controls more than
-        /// once and produced the visibly oversized right margin.
+        /// Fits the receipt body within the center 72 mm of an 80 mm roll.
         /// </summary>
         public void ApplyThermalPrintSafety()
         {
@@ -43,38 +46,59 @@ namespace ASFuelControl.Reports.Invoices
 
             volumeCaptionTextBox.Value = "\u03A0\u039F\u03A3.";
             ExpandTotalsLabels();
-            ExpandLineAmountColumn();
+            ConfigureThermalColumns();
             FlowTransactionDateBeforeColumns();
 
-            PageSettings.Margins = new Telerik.Reporting.Drawing.MarginsU(
-                Telerik.Reporting.Drawing.Unit.Mm(2D),
-                Telerik.Reporting.Drawing.Unit.Mm(2D),
-                PageSettings.Margins.Top,
-                PageSettings.Margins.Bottom);
-            Width = Telerik.Reporting.Drawing.Unit.Mm(76D);
+            Unit contentWidth = Unit.Mm(ThermalContentWidthMm);
+            FitThermalItemsToWidth(pageHeaderSection1.Items, contentWidth);
+            FitThermalItemsToWidth(groupHeaderSection1.Items, contentWidth);
+            FitThermalItemsToWidth(pageFooterSection1.Items, contentWidth);
+
+            Unit sideMargin = Unit.Mm(4D);
+            PageSettings.Margins = new MarginsU(sideMargin, sideMargin, PageSettings.Margins.Top, PageSettings.Margins.Bottom);
+            Width = contentWidth;
         }
 
-        private void ExpandLineAmountColumn()
+        private void ConfigureThermalColumns()
         {
-            // The original 12 mm amount column wraps or clips values such as
-            // 1.009,85 on an 80 mm roll. Use the remaining printable width and
-            // move the compact VAT column beside it.
-            var amountWidth = Telerik.Reporting.Drawing.Unit.Cm(1.35D);
-            totalAmountCaptionTextBox.Size = new Telerik.Reporting.Drawing.SizeU(
-                amountWidth,totalAmountCaptionTextBox.Size.Height);
-            totalAmountDataTextBox.Size = new Telerik.Reporting.Drawing.SizeU(
-                amountWidth,totalAmountDataTextBox.Size.Height);
+            SetThermalColumn(nameCaptionTextBox, nameDataTextBox, 0D, 24D);
+            SetThermalColumn(volumeCaptionTextBox, volumeDataTextBox, 24D, 13D);
+            SetThermalColumn(unitPriceCaptionTextBox, unitPriceDataTextBox, 37D, 10D);
+            SetThermalColumn(totalAmountCaptionTextBox, totalAmountDataTextBox, 47D, 13D);
+            SetThermalColumn(textBox12, textBoxVATPercentage, 60D, 12D);
 
-            var vatX = Telerik.Reporting.Drawing.Unit.Cm(6.55D);
-            var vatWidth = Telerik.Reporting.Drawing.Unit.Cm(0.95D);
-            textBox12.Location = new Telerik.Reporting.Drawing.PointU(
-                vatX,textBox12.Location.Y);
-            textBox12.Size = new Telerik.Reporting.Drawing.SizeU(
-                vatWidth,textBox12.Size.Height);
-            textBoxVATPercentage.Location = new Telerik.Reporting.Drawing.PointU(
-                vatX,textBoxVATPercentage.Location.Y);
-            textBoxVATPercentage.Size = new Telerik.Reporting.Drawing.SizeU(
-                vatWidth,textBoxVATPercentage.Size.Height);
+            Unit priceCaptionPadding = Unit.Point(0.5D);
+            unitPriceCaptionTextBox.Style.Padding.Left = priceCaptionPadding;
+            unitPriceCaptionTextBox.Style.Padding.Right = priceCaptionPadding;
+            nameDataTextBox.CanGrow = true;
+            nameDataTextBox.TextWrap = true;
+        }
+
+        private static void SetThermalColumn(TextBox caption, TextBox value, double leftMm, double widthMm)
+        {
+            Unit left = Unit.Mm(leftMm);
+            Unit width = Unit.Mm(widthMm);
+            caption.Left = left;
+            caption.Width = width;
+            value.Left = left;
+            value.Width = width;
+            value.Style.VerticalAlign = VerticalAlign.Top;
+        }
+
+        private static void FitThermalItemsToWidth(IEnumerable items, Unit contentWidth)
+        {
+            foreach (ReportItem item in items)
+            {
+                if (item.Right > contentWidth)
+                {
+                    item.Width = contentWidth - item.Left;
+                }
+
+                if (item is Panel panel)
+                {
+                    FitThermalItemsToWidth(panel.Items, panel.Width);
+                }
+            }
         }
 
         private void FlowTransactionDateBeforeColumns()

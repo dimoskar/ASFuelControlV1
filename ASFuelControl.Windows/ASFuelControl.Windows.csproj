@@ -1920,6 +1920,7 @@
     <Compile Include="UI\Controls\InvoicingFields.cs" />
     <Compile Include="Threads\SharedDocumentRuntime.cs" />
     <Compile Include="Threads\SharedInvoicePrinting.cs" />
+    <Compile Include="Threads\ThermalPrinterAlignment.cs" />
     <ProjectReference Include="..\ASFuelControl.Invoicing\ASFuelControl.Invoicing.csproj">
       <Project>{D29F8705-93AF-4496-8B93-9B9E910B732E}</Project>
       <Name>ASFuelControl.Invoicing</Name>
