@@ -36,6 +36,15 @@ namespace ASFuelControl.Windows.UI.Catalogs
             }
         }
 
+        private void OpenPeriodReport(object sender, EventArgs e)
+        {
+            bool wholesale = sender == btnWholesale;
+            using (var form = new Reports.PeriodReportForm(Properties.Settings.Default.DBConnection, wholesale))
+            {
+                form.ShowDialog(this);
+            }
+        }
+
         private void radButton1_Click(object sender, EventArgs e)
         {
             UI.SettingForms.MainSettingsForm settingsForm = new SettingForms.MainSettingsForm();

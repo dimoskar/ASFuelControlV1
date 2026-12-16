@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Globalization;
 using System.Linq;
 using ASFuelControl.Data;
 using ASFuelControl.Data.Implementation;
@@ -10,15 +9,9 @@ using Telerik.Reporting.Drawing;
 
 namespace ASFuelControl.Reports
 {
-    internal sealed class ShiftSummaryReport : Report
+    internal sealed class ShiftSummaryReport : SummaryReport
     {
         private const int PageWidth = 523;
-        private static readonly CultureInfo Greek = CultureInfo.GetCultureInfo("el-GR");
-        private static readonly Color Ink = Color.FromArgb(20, 47, 66);
-        private static readonly Color Teal = Color.FromArgb(0, 103, 94);
-        private static readonly Color Mint = Color.FromArgb(234, 244, 242);
-        private static readonly Color HeaderFill = Color.FromArgb(237, 242, 244);
-        private static readonly Color Rule = Color.FromArgb(205, 217, 220);
 
         public sealed class FlowRow
         {
@@ -51,16 +44,9 @@ namespace ASFuelControl.Reports
             }
         }
 
-        public ShiftSummaryReport(Shift shift, ShiftSalesTotals payments, IList<SalesTransaction> sales, IList<InvoiceLine> checks, Guid checkType)
+        public ShiftSummaryReport(Shift shift, ShiftSalesTotals payments, IList<SalesTransaction> sales, IList<InvoiceLine> checks, Guid checkType) : base(PageWidth)
         {
             Name = "Αναφορά βάρδιας";
-            Culture = Greek;
-            Style.Font.Name = "Segoe UI";
-            Width = Unit.Point(PageWidth);
-            PageSettings.PaperKind = System.Drawing.Printing.PaperKind.A4;
-            var side = Unit.Point(36);
-            var vertical = Unit.Point(22);
-            PageSettings.Margins = new MarginsU(side, side, vertical, vertical);
             var rows = new List<FlowRow>();
             var total = new FlowRow(1, "Γενικό σύνολο", true, sales);
             var fuels = sales.GroupBy(s => s.Nozzle?.FuelType?.Name ?? "Χωρίς καύσιμο").OrderBy(g => g.Key);
@@ -172,15 +158,6 @@ namespace ASFuelControl.Reports
             section.Items.Add(bar);
         }
 
-        private static void Metric(ReportSection section, int x, int width, string label, string value)
-        {
-            var title = Cell(section, x, 102, width, 23, label, 8, true);
-            title.Style.BackgroundColor = Mint;
-            title.Style.Color = Teal;
-            var figure = Cell(section, x, 125, width, 33, value, 16, true);
-            figure.Style.BackgroundColor = Mint;
-        }
-
         private static void PaymentRow(ReportSection section, int y, string label, string share, string amount, bool bold, bool header)
         {
             var name = Cell(section, 0, y, 177, 20, label, 9, bold);
@@ -261,31 +238,6 @@ namespace ASFuelControl.Reports
             footer.Items.Add(checkReport);
             footer.Height = Unit.Point(26);
             footer.KeepTogether = false;
-        }
-
-        private static TextBox Cell(ReportSectionBase section, double x, double y, double width, double height, string value, int font, bool bold = false, bool right = false)
-        {
-            var box = new TextBox { Left = Unit.Point(x), Top = Unit.Point(y), Width = Unit.Point(width), Height = Unit.Point(height), Value = value };
-            box.Style.Font.Size = Unit.Point(font);
-            box.Style.Font.Bold = bold;
-            box.Style.Color = Ink;
-            box.Style.Padding.Left = Unit.Point(4);
-            box.Style.Padding.Right = Unit.Point(4);
-            box.Style.VerticalAlign = VerticalAlign.Middle;
-            box.Style.TextAlign = right ? HorizontalAlign.Right : HorizontalAlign.Left;
-            section.Items.Add(box);
-            return box;
-        }
-
-        private static void TableStyle(TextBox cell, bool header)
-        {
-            cell.Style.BorderStyle.Bottom = BorderType.Solid;
-            cell.Style.BorderWidth.Bottom = Unit.Point(0.5);
-            cell.Style.BorderColor.Bottom = Rule;
-            if (header)
-            {
-                cell.Style.BackgroundColor = HeaderFill;
-            }
         }
     }
 }

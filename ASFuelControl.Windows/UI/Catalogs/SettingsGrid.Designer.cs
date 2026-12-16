@@ -38,6 +38,10 @@
             this.radButton5 = new Telerik.WinControls.UI.RadButton();
             this.radButton10 = new Telerik.WinControls.UI.RadButton();
             this.btnShiftReports = new Telerik.WinControls.UI.RadButton();
+            this.reportsPage = new Telerik.WinControls.UI.RadPageViewPage();
+            this.reportsPanel = new System.Windows.Forms.FlowLayoutPanel();
+            this.btnOutflows = new Telerik.WinControls.UI.RadButton();
+            this.btnWholesale = new Telerik.WinControls.UI.RadButton();
             this.radPageView1 = new Telerik.WinControls.UI.RadPageView();
             this.radPageViewPage1 = new Telerik.WinControls.UI.RadPageViewPage();
             this.radPageViewPage2 = new Telerik.WinControls.UI.RadPageViewPage();
@@ -66,6 +70,10 @@
             ((System.ComponentModel.ISupportInitialize)(this.radButton5)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.radButton10)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.btnShiftReports)).BeginInit();
+            ((System.ComponentModel.ISupportInitialize)(this.btnOutflows)).BeginInit();
+            ((System.ComponentModel.ISupportInitialize)(this.btnWholesale)).BeginInit();
+            this.reportsPage.SuspendLayout();
+            this.reportsPanel.SuspendLayout();
             ((System.ComponentModel.ISupportInitialize)(this.radPageView1)).BeginInit();
             this.radPageView1.SuspendLayout();
             this.radPageViewPage1.SuspendLayout();
@@ -97,7 +105,6 @@
             this.flowLayoutPanel1.Controls.Add(this.radButton1);
             this.flowLayoutPanel1.Controls.Add(this.radButton5);
             this.flowLayoutPanel1.Controls.Add(this.radButton10);
-            this.flowLayoutPanel1.Controls.Add(this.btnShiftReports);
             this.flowLayoutPanel1.AutoScroll = true;
             this.flowLayoutPanel1.Dock = System.Windows.Forms.DockStyle.Fill;
             this.flowLayoutPanel1.Location = new System.Drawing.Point(0, 0);
@@ -228,6 +235,18 @@
             this.radButton10.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageAboveText;
             this.radButton10.Click += new System.EventHandler(this.radButton10_Click);
             //
+            // reportsPage
+            //
+            this.reportsPage.Controls.Add(this.reportsPanel);
+            this.reportsPage.Name = "reportsPage";
+            this.reportsPage.Text = "Reports";
+            this.reportsPanel.AutoScroll = true;
+            this.reportsPanel.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.reportsPanel.Name = "reportsPanel";
+            this.reportsPanel.Controls.Add(this.btnShiftReports);
+            this.reportsPanel.Controls.Add(this.btnOutflows);
+            this.reportsPanel.Controls.Add(this.btnWholesale);
+            //
             // btnShiftReports
             //
             this.btnShiftReports.Font = this.radButton10.Font;
@@ -236,16 +255,45 @@
             this.btnShiftReports.Margin = new System.Windows.Forms.Padding(10);
             this.btnShiftReports.Name = "btnShiftReports";
             this.btnShiftReports.Size = new System.Drawing.Size(172, 155);
-            this.btnShiftReports.TabIndex = 19;
+            this.btnShiftReports.TabIndex = 0;
             this.btnShiftReports.Text = "Αναφορές Βαρδιών";
             this.btnShiftReports.TextAlignment = System.Drawing.ContentAlignment.TopCenter;
             this.btnShiftReports.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageAboveText;
             this.btnShiftReports.Click += this.OpenShiftReports;
+            //
+            // btnOutflows
+            //
+            this.btnOutflows.Font = this.btnShiftReports.Font;
+            this.btnOutflows.Image = global::ASFuelControl.Windows.Properties.Resources.FuelPump_128;
+            this.btnOutflows.ImageAlignment = System.Drawing.ContentAlignment.MiddleCenter;
+            this.btnOutflows.Margin = this.btnShiftReports.Margin;
+            this.btnOutflows.Name = "btnOutflows";
+            this.btnOutflows.Size = this.btnShiftReports.Size;
+            this.btnOutflows.TabIndex = 1;
+            this.btnOutflows.Text = "Εκροές Περιόδου";
+            this.btnOutflows.TextAlignment = System.Drawing.ContentAlignment.TopCenter;
+            this.btnOutflows.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageAboveText;
+            this.btnOutflows.Click += this.OpenPeriodReport;
+            //
+            // btnWholesale
+            //
+            this.btnWholesale.Font = this.btnShiftReports.Font;
+            this.btnWholesale.Image = global::ASFuelControl.Windows.Properties.Resources.Invoice_128;
+            this.btnWholesale.ImageAlignment = System.Drawing.ContentAlignment.MiddleCenter;
+            this.btnWholesale.Margin = this.btnShiftReports.Margin;
+            this.btnWholesale.Name = "btnWholesale";
+            this.btnWholesale.Size = new System.Drawing.Size(215, 155);
+            this.btnWholesale.TabIndex = 2;
+            this.btnWholesale.Text = "Παραστατικά Χονδρικής";
+            this.btnWholesale.TextAlignment = System.Drawing.ContentAlignment.TopCenter;
+            this.btnWholesale.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageAboveText;
+            this.btnWholesale.Click += this.OpenPeriodReport;
             // 
             // radPageView1
             // 
             this.radPageView1.Controls.Add(this.radPageViewPage1);
             this.radPageView1.Controls.Add(this.radPageViewPage2);
+            this.radPageView1.Controls.Add(this.reportsPage);
             this.radPageView1.Dock = System.Windows.Forms.DockStyle.Fill;
             this.radPageView1.Location = new System.Drawing.Point(10, 10);
             this.radPageView1.Name = "radPageView1";
@@ -529,6 +577,10 @@
             ((System.ComponentModel.ISupportInitialize)(this.radButton5)).EndInit();
             ((System.ComponentModel.ISupportInitialize)(this.radButton10)).EndInit();
             ((System.ComponentModel.ISupportInitialize)(this.btnShiftReports)).EndInit();
+            ((System.ComponentModel.ISupportInitialize)(this.btnOutflows)).EndInit();
+            ((System.ComponentModel.ISupportInitialize)(this.btnWholesale)).EndInit();
+            this.reportsPanel.ResumeLayout(false);
+            this.reportsPage.ResumeLayout(false);
             ((System.ComponentModel.ISupportInitialize)(this.radPageView1)).EndInit();
             this.radPageView1.ResumeLayout(false);
             this.radPageViewPage1.ResumeLayout(false);
@@ -582,5 +634,9 @@
         private Telerik.WinControls.UI.RadButton radButton11;
         private Telerik.WinControls.UI.RadButton radButton10;
         private Telerik.WinControls.UI.RadButton btnShiftReports;
+        private Telerik.WinControls.UI.RadPageViewPage reportsPage;
+        private System.Windows.Forms.FlowLayoutPanel reportsPanel;
+        private Telerik.WinControls.UI.RadButton btnOutflows;
+        private Telerik.WinControls.UI.RadButton btnWholesale;
     }
 }

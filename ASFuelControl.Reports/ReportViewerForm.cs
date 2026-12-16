@@ -48,6 +48,15 @@ namespace ASFuelControl.Reports
             }
         }
 
+        internal void PreviewPeriodReport(PeriodReport report)
+        {
+            Text = report.Name;
+            disposableObject.Add(report);
+            var source = new Telerik.Reporting.InstanceReportSource { ReportDocument = report };
+            reportViewer1.ReportSource = source;
+            reportViewer1.RefreshReport();
+        }
+
         public void InvoicePerDayReport()
         {
             using (SelectFromToForm sftf = new SelectFromToForm())

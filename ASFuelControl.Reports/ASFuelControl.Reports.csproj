@@ -267,6 +267,12 @@
     <Compile Include="SelectFromToForm.Designer.cs">
       <DependentUpon>SelectFromToForm.cs</DependentUpon>
     </Compile>
+    <Compile Include="SummaryReport.cs" />
+    <Compile Include="PeriodReport.cs" />
+    <Compile Include="PeriodReportData.cs" />
+    <Compile Include="PeriodReportForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="ShiftHistoryForm.cs">
       <SubType>Form</SubType>
     </Compile>
