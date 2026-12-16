@@ -48,21 +48,15 @@ namespace ASFuelControl.Windows.Threads
             // present before a page is frozen in the print operation. Laser
             // reports keep only the provider/myDATA identity and MARK beside the
             // established signature area; no separate report footer is created.
-            bool laserReport = !profile.Thermal;
-            string fiscalFooter;
-            if (laserReport)
-            {
-                fiscalFooter = SharedInvoicePrinting.LaserFiscalLine(snapshot,
-                    response);
-            }
-            else
-            {
-                fiscalFooter = SharedInvoicePrinting.Footer(snapshot, response);
-            }
-
             using (var db = new Data.DatabaseModel(Properties.Settings.Default.DBConnection))
             {
                 var invoice = db.Invoices.Single(i => i.InvoiceId == snapshot.InvoiceId);
+                if (SharedInvoicePrinting.NeedsIlydaProviderUrl(response))
+                {
+                    var saved = db.MyDataInvoices.SingleOrDefault(item => item.InvoiceId == snapshot.InvoiceId);
+                    SharedInvoicePrinting.RestoreIlydaProviderUrl(snapshot.InvoiceId, saved, response);
+                }
+                string fiscalFooter = profile.Thermal ? SharedInvoicePrinting.Footer(snapshot, response) : SharedInvoicePrinting.LaserFiscalLine(snapshot, response);
                 var qrCodeUrl = response == null ? invoice.QRCodeData : response.QrCodeUrl;
                 if (profile.Thermal)
                 {

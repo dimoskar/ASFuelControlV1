@@ -455,7 +455,7 @@ namespace ASFuelControl.Windows.Threads
                 .OrderByDescending(s => s.TransactionTimeStamp)
                 .ThenByDescending(s => s.SalesTransactionId)
                 .FirstOrDefault();
-            if (latestSale == null)
+            if (latestSale == null || latestSale.TotalizerEnd < 0 || nozzle.TotalCounter < 0)
             {
                 this.ClearNozzleMismatchCandidate(nozzleId);
                 return;
@@ -518,8 +518,9 @@ namespace ASFuelControl.Windows.Threads
             this.ClearNozzleMismatchCandidate(nozzleId);
             this.CreateUpdateNozzleAlert(
                 db,
-                nozzleId,
+                nozzle,
                 Common.Enumerators.AlarmEnum.NozzleTotalError,
+                latestSale.TotalizerEnd,
                 verifiedDifference);
         }
 
@@ -600,6 +601,12 @@ namespace ASFuelControl.Windows.Threads
                 {
                     return false;
                 }
+
+                var dispenser = verifiedNozzle.Dispenser;
+                var journal = new PendingDeliveryStore(dispenser.CommunicationControllerId, connectionString);
+                int position = verificationDatabase.Nozzles.Count(n => n.DispenserId == verifiedNozzle.DispenserId && n.OrderId < verifiedNozzle.OrderId) + 1;
+                if (journal.HasUnsettledMeter(dispenser.Channel, dispenser.PhysicalAddress, position, expectedLatestSaleTotalizer, expectedTotalCounter))
+                    return false;
 
                 string formattedTotalCounter =
                     verifiedNozzle.TotalCounter.ToString("N2");
@@ -764,14 +771,11 @@ namespace ASFuelControl.Windows.Threads
             }
         }
 
-        public void CreateUpdateNozzleAlert(DatabaseModel db, Guid deviceId, Common.Enumerators.AlarmEnum alertType, decimal diff)
+        private void CreateUpdateNozzleAlert(DatabaseModel db, Nozzle nozzle, Common.Enumerators.AlarmEnum alertType, decimal closingMeter, decimal diff)
         {
+            Guid deviceId = nozzle.NozzleId;
             SystemEvent se = db.SystemEvents.Where(s => s.AlarmType == (int)alertType && s.NozzleId == deviceId &&
                 !s.ResolvedDate.HasValue).FirstOrDefault();
-            Nozzle nozzle = db.Nozzles.Where(t => t.NozzleId == deviceId).FirstOrDefault();
-            if (nozzle == null)
-                return;
-            decimal totalVolumeDiff = se == null ? 0 : decimal.Parse(se.GetData("VolumeDifference", (0).ToString("N2")));
 
             if (se != null)
             {
@@ -784,7 +788,8 @@ namespace ASFuelControl.Windows.Threads
             se.EventId = Guid.NewGuid();
             db.Add(se);
             se.AddData("TotalVolumeCounter", nozzle.TotalCounter.ToString("N2"));
-            se.AddData("LastVolumeCounter", nozzle.ReferenceTotalizer.ToString("N2"));
+            string previousReading = closingMeter.ToString("N2");
+            se.AddData("LastVolumeCounter", previousReading);
             se.AddData("TotalDifference", diff.ToString("N2"));
             se.AddData("VolumeDifference", (diff / (decimal)Math.Pow(10, (double)nozzle.Dispenser.TotalVolumeDecimalPlaces)).ToString("N2"));
             se.NozzleId = nozzle.NozzleId;

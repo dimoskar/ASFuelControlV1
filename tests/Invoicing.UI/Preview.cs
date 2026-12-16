@@ -545,6 +545,7 @@ namespace ASFuelControl.Windows.Threads
     }
     internal sealed class SharedInvoiceStatus
     {
+        internal FiscalAttemptEvidence UnconfirmedSamtecAttempt;
         internal string PendingSummary;
         internal bool CanSubmitPrinted;
         internal bool AlreadyPrinted;
@@ -598,7 +599,15 @@ namespace ASFuelControl.Windows.Threads
         internal static ProviderPaymentResult RefundPayment(Guid id,Guid original) { throw new InvalidOperationException("No transport in preview"); }
         internal static ProviderPaymentResult RecoverRefund(Guid id,Guid original) { throw new InvalidOperationException("No transport in preview"); }
         internal static InvoiceWorkflowResult AuthorizeAndResumeSubmission(Guid id) { throw new InvalidOperationException("No transport in preview"); }
-        internal static InvoiceWorkflowResult ResumeIssuance(Guid id) { throw new InvalidOperationException("No transport in preview"); }
+        internal static string ConfirmSamtecUnsigned(Guid id, Guid attemptId, long revision, string reference)
+        {
+            throw new InvalidOperationException("No DB in preview");
+        }
+        internal static InvoiceWorkflowResult ResumeIssuance(Guid id, Guid? confirmedAttempt = null,
+            long? confirmedRevision = null, string confirmedPayloadHash = null)
+        {
+            throw new InvalidOperationException("No transport in preview");
+        }
         internal static InvoiceWorkflowResult SubmitPrintedInvoice(Guid id) { throw new InvalidOperationException("No transport in preview"); }
         internal static InvoiceWorkflowResult Process(Guid id,bool print,string reason)
         {

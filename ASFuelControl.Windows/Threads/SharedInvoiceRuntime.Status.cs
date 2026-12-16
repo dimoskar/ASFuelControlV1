@@ -25,6 +25,7 @@ namespace ASFuelControl.Windows.Threads
         internal bool CanReplaceLegacyFiscalEvidence;
         internal bool CanPrintHistorical;
         internal bool AlreadyPrinted;
+        internal FiscalAttemptEvidence UnconfirmedSamtecAttempt;
         internal ProviderRoute ConfiguredProvider;
         internal string ConnectionProblem;
         internal string InvoiceSignature;
@@ -39,8 +40,10 @@ namespace ASFuelControl.Windows.Threads
         internal bool CanRecoverRefund;
         internal bool IsRefundPayment;
         internal ProviderResendAssessment ProviderResend;
-        internal bool LegacyMyDataError228;
+        internal bool LegacyDuplicateNeedsRecovery;
         internal bool CanChangePaymentMethod;
+        internal Guid? PaymentChangeAttemptId;
+        internal bool AutomaticPaymentRecoveryPaused;
         internal bool VoidedPaymentRequiresPaymentMethodChange;
         internal bool IssueDateMismatchRejected;
         internal bool CanReissueAfterIssueDateMismatch;
@@ -116,16 +119,15 @@ namespace ASFuelControl.Windows.Threads
                 };
                 status.InvoiceSignature = ReadInvoiceSignature(entries);
                 var paymentEntry = entries.LastOrDefault(a => a.Family == "Payment" && a.Operation == "Payment");
+                status.AutomaticPaymentRecoveryPaused = snapshot?.Payment != null && SqlProviderPaymentStore.RequiresManualRecovery(sql.Value, lease, paymentEntry);
                 InvoicePaymentMethodChange latestPaymentMethodChange =
                     status.Snapshot?.PaymentMethodChanges?.LastOrDefault();
                 bool paymentWasSuperseded = paymentEntry != null &&
                     latestPaymentMethodChange != null &&
-                    latestPaymentMethodChange.PreviousPaymentType !=
-                        latestPaymentMethodChange.PaymentType &&
-                    latestPaymentMethodChange.ChangedUtc > paymentEntry.UpdatedUtc &&
+                    latestPaymentMethodChange.Supersedes(paymentEntry.AttemptId, paymentEntry.UpdatedUtc) &&
                     (paymentEntry.State == "Declined" ||
                      paymentEntry.State == "Failed" ||
-                     paymentEntry.State == "Voided");
+                     paymentEntry.State == "Voided" || paymentEntry.State == ProviderPaymentAttemptStates.Superseded);
                 status.VoidedPaymentRequiresPaymentMethodChange =
                     paymentEntry?.State == "Voided" &&
                     !paymentWasSuperseded;
@@ -148,6 +150,19 @@ namespace ASFuelControl.Windows.Threads
                 {
                     var invoice = db.Invoices.SingleOrDefault(i => i.InvoiceId == id);
                     status.AlreadyPrinted = invoice?.IsPrinted == true;
+                    var signingAttempt = entries.LastOrDefault();
+                    if (snapshot?.Signing?.Scope.SignerKey == SamtecFiscalSigner.Key && snapshot.Payment == null &&
+                        signingAttempt?.Operation == "Sign" && signingAttempt.State == "Unknown" &&
+                        entries.All(entry => entry.Family == "Signing" && entry.State != "Signed") &&
+                        invoice != null && !status.AlreadyPrinted && string.IsNullOrWhiteSpace(invoice.InvoiceSignature) &&
+                        string.IsNullOrWhiteSpace(invoice.QRCodeData) && !db.MyDataInvoices.Any(item => item.InvoiceId == id && item.Mark > 0))
+                    {
+                        var originalScope = JsonConvert.DeserializeObject<FiscalSigningScope>(signingAttempt.Scope);
+                        if (FiscalSigningCoordinator.SameScope(snapshot.Signing.Scope, originalScope))
+                        {
+                            status.UnconfirmedSamtecAttempt = signingAttempt;
+                        }
+                    }
                     status.CanPrintHistorical = status.Snapshot == null && entries.Length == 0 &&
                         invoice?.IsPrinted == true && invoice.Number > 0;
                     status.PaymentType = invoice?.PaymentType ??
@@ -165,7 +180,7 @@ namespace ASFuelControl.Windows.Threads
                             status.ConfiguredProvider = null;
                         }
                     }
-                    status.CanChangePaymentMethod = PaymentMethodCanChange(db,invoice,status,entries);
+                    status.CanChangePaymentMethod = PaymentMethodCanChange(lease,db,invoice,status,entries);
                     AssessIssueDateMismatchReissue(db, invoice, status, entries, currentRoute);
                     if (status.Snapshot == null && entries.Length == 0)
                     {
@@ -180,14 +195,13 @@ namespace ASFuelControl.Windows.Threads
             ReadPaymentCompensationStatus(id,status);
             FiscalAttemptEvidence latestSubmission = status.Attempts
                 .LastOrDefault(attempt => attempt.Family == "Submission");
-            status.LegacyMyDataError228 =
-                ProviderSubmissionService.IsLegacyMyDataError228(
-                    latestSubmission);
+            status.LegacyDuplicateNeedsRecovery = ProviderSubmissionService.IsLegacyITimologiaExternalIdConflict(latestSubmission) ||
+                ProviderSubmissionService.IsLegacyMyDataError228(latestSubmission);
             if (status.Snapshot?.Provider != null && status.Attempts.Any(a => a.Family == "Submission"))
             {
                 try
                 {
-                    status.ProviderResend = status.LegacyMyDataError228
+                    status.ProviderResend = status.LegacyDuplicateNeedsRecovery
                         ? null
                         : new ProviderSubmissionService(sql.Value,
                             new CurrentCredentials()).GetResendAssessment(id);
@@ -322,7 +336,7 @@ namespace ASFuelControl.Windows.Threads
                 entry.Family == "Signing");
             return latestSigning?.State == "Signed";
         }
-        internal static string ChangePaymentMethod(Guid id, int paymentType)
+        internal static string ChangePaymentMethod(Guid id, int expectedPaymentType, int paymentType, Guid? confirmedAttemptId)
         {
             if (!Enum.IsDefined(typeof(Common.Enumerators.PaymentTypeEnum),paymentType))
                 throw new ArgumentOutOfRangeException(nameof(paymentType));
@@ -336,7 +350,11 @@ namespace ASFuelControl.Windows.Threads
                     previous = invoice.PaymentType ?? (int)Common.Enumerators.PaymentTypeEnum.Cash;
                 }
                 if (previous == paymentType) return "Ο τρόπος πληρωμής δεν άλλαξε.";
+                var current = ReadStatus(id);
+                if (previous != expectedPaymentType || !current.CanChangePaymentMethod || current.PaymentChangeAttemptId != confirmedAttemptId)
+                    throw new InvalidOperationException("Η κατάσταση της συναλλαγής άλλαξε. Ανανεώστε το παραστατικό.");
 
+                string operatorName = string.IsNullOrWhiteSpace(Program.CurrentUserName) ? Environment.UserName : Program.CurrentUserName;
                 var store = new SqlInvoiceWorkflowStore(sql.Value);
                 var originalBytes = store.Load(lease);
                 byte[] replacementBytes = null;
@@ -366,12 +384,14 @@ namespace ASFuelControl.Windows.Threads
                         : new System.Collections.Generic.List<InvoicePaymentMethodChange>(saved.PaymentMethodChanges);
                     replacement.PaymentMethodChanges.Add(new InvoicePaymentMethodChange {
                         PreviousPaymentType = previous, PaymentType = paymentType,
-                        ChangedBy = Program.CurrentUserName, ChangedUtc = DateTime.UtcNow
+                        ChangedBy = operatorName, ChangedUtc = DateTime.UtcNow,
+                        PaymentChangeAttemptId = confirmedAttemptId
                     });
-                    replacementBytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(replacement));
+                    string json = JsonConvert.SerializeObject(replacement);
+                    replacementBytes = Encoding.UTF8.GetBytes(json);
                 }
-                store.ChangePaymentMethod(lease,originalBytes,replacementBytes,previous,paymentType);
-                return "Ο τρόπος πληρωμής ενημερώθηκε. Το προηγούμενο αίτημα ακυρώθηκε τοπικά και η επόμενη έκδοση θα χρησιμοποιήσει νέο payload.";
+                store.ChangePaymentMethod(lease,originalBytes,replacementBytes,previous,paymentType,confirmedAttemptId,operatorName);
+                return "Ο τρόπος πληρωμής ενημερώθηκε. Η έκδοση του παραστατικού θα συνεχιστεί με τον νέο τρόπο πληρωμής.";
             }
         }
         private static void RequireSamePaymentChangeScope(InvoiceWorkflowSnapshot saved,
@@ -395,7 +415,7 @@ namespace ASFuelControl.Windows.Threads
             return left.ProviderKey == right.ProviderKey && left.TestMode == right.TestMode &&
                 left.IssuerVat == right.IssuerVat && left.IssuerBranch == right.IssuerBranch;
         }
-        private static bool PaymentMethodCanChange(Data.DatabaseModel db, Data.Invoice invoice,
+        private static bool PaymentMethodCanChange(IFiscalDocumentLease lease, Data.DatabaseModel db, Data.Invoice invoice,
             SharedInvoiceStatus status, FiscalAttemptEvidence[] entries)
         {
             if (invoice == null || invoice.Number <= 0 || invoice.IsPrinted == true ||
@@ -406,19 +426,34 @@ namespace ASFuelControl.Windows.Threads
             if (!Enum.IsDefined(typeof(Common.Enumerators.PaymentTypeEnum),status.PaymentType))
                 return false;
             if (status.Snapshot == null) return entries.Length == 0;
-            return entries.All(entry =>
-                entry.Family == "Signing" && entry.Operation == "Sign" &&
+            var payment = entries.LastOrDefault(entry => entry.Family == "Payment");
+            if (payment != null && payment.Operation == "Payment" &&
+                payment.State != "Voided" && payment.State != ProviderPaymentAttemptStates.Superseded)
+            {
+                bool fiscalBlocker = entries.Any(entry => entry.Family != "Payment" && entry.Family != "ProviderSession" && !AllowsPaymentChange(entry));
+                if (fiscalBlocker) return false;
+                var workflows = new SqlInvoiceWorkflowStore(sql.Value);
+                Guid? candidate = workflows.PaymentChangeCandidate(lease);
+                status.PaymentChangeAttemptId = candidate;
+                return candidate.HasValue;
+            }
+            return entries.All(AllowsPaymentChange);
+        }
+
+        private static bool AllowsPaymentChange(FiscalAttemptEvidence entry)
+        {
+            return entry.Family == "Signing" && entry.Operation == "Sign" &&
                     (entry.State == "Prepared" || entry.State == "Rejected" || entry.State == "FailedBeforeDispatch") ||
                 entry.Family == "Submission" && entry.Operation == "Issue" && entry.State == "Rejected" ||
                 entry.Family == "ProviderSession" && entry.Operation == "SignPayment" &&
-                    (entry.State == "Rejected" || entry.State == "Cancelled" || entry.State == "Expired") ||
+                    (entry.State == "Rejected" || entry.State == "Cancelled" || entry.State == "Expired" || entry.State == ProviderPaymentAttemptStates.Superseded) ||
                 entry.Family == "Payment" &&
                     (entry.Operation == "Payment" &&
                         (entry.State == "Declined" ||
                          entry.State == "Failed" ||
-                         entry.State == "Voided") ||
+                         entry.State == "Voided" || entry.State == ProviderPaymentAttemptStates.Superseded) ||
                      entry.Operation == "Void" &&
-                        entry.State == FiscalPaymentState.Accepted.ToString()));
+                        entry.State == FiscalPaymentState.Accepted.ToString());
         }
         private static void ReadPaymentCompensationStatus(Guid id, SharedInvoiceStatus status)
         {
@@ -617,16 +652,32 @@ namespace ASFuelControl.Windows.Threads
             {
                 var status = ReadStatus(id);
                 if (status.Snapshot == null) throw new InvalidOperationException("Το παραστατικό δεν έχει αποθηκευμένη κοινή ροή προς ανάκτηση. Ελέγξτε τη σύνοψη.");
+                if (status.Snapshot.SignedMyData != null && status.Attempts.Any(a => a.Family == "Submission"))
+                {
+                    var providers = new ProviderSubmissionService(sql.Value, new CurrentCredentials());
+                    return RecoverSignedMyData(id, providers);
+                }
                 if (status.Attempts.Any(a => a.Family == "Print" && a.Operation != "PrintTF2")) return "Η εκτύπωση έχει δικό της ιστορικό. Χρησιμοποιήστε έλεγχο έκβασης ή επανεκτύπωση.";
+                void ContinueRecoveredInvoice(ProviderSubmissionResult submission)
+                {
+                    if (submission?.Accepted == true && status.Snapshot.Provider?.ProviderKey == InvoiceProviderCatalog.ITimologiaKey &&
+                        (status.LegacyDuplicateNeedsRecovery || status.State("Submission") == "ReconciliationRequired"))
+                    {
+                        // Project the durable acceptance and let the existing print workflow continue.
+                        workflow.Value.Process(id, null, false);
+                    }
+                }
                 if (status.Snapshot.Payment != null && status.Attempts.Any(a => a.Family == "Payment" || a.Family == "ProviderSession"))
                 {
                     var payment = new ProviderPaymentService(sql.Value,new CurrentCredentials()).Recover(id);
+                    ContinueRecoveredInvoice(payment.Submission);
                     return "Πληρωμή: " + payment.Payment?.State + " / Διαβίβαση: " + payment.Submission?.State +
                         (string.IsNullOrWhiteSpace(payment.Payment?.ErrorMessage) ? "" : "\r\n" + payment.Payment.ErrorMessage);
                 }
                 if (status.Attempts.Any(a => a.Family == "Submission"))
                 {
                     var result = new ProviderSubmissionService(sql.Value,new CurrentCredentials()).Recover(id);
+                    ContinueRecoveredInvoice(result);
                     return result.State + "\r\n" + string.Join("\r\n", result.Response?.Errors ?? new string[0]) + "\r\n" + string.Join("\r\n", result.Response?.Warnings ?? new string[0]);
                 }
                 if (status.Attempts.Any(a => a.Family == "Signing"))
@@ -634,7 +685,26 @@ namespace ASFuelControl.Windows.Threads
                 return "Δεν υπάρχει εξωτερική προσπάθεια προς ανάκτηση.";
             }
         }
-        internal static InvoiceWorkflowResult ResumeIssuance(Guid id)
+        internal static string ConfirmSamtecUnsigned(Guid id, Guid attemptId, long revision, string reference)
+        {
+            using (var lease = sql.Value.EnterInvoice(id))
+            {
+                var current = ReadStatus(id);
+                var attempt = current.UnconfirmedSamtecAttempt;
+                if (attempt == null || attempt.AttemptId != attemptId || attempt.Revision != revision)
+                {
+                    throw new InvalidOperationException("Η κατάσταση του παραστατικού άλλαξε. Ελέγξτε ξανά τη σήμανση.");
+                }
+                var document = new FiscalDocumentReference(FiscalDocumentKind.Invoice, id);
+                var service = SigningService();
+                string operatorName = string.IsNullOrWhiteSpace(Program.CurrentUserName) ? Environment.UserName : Program.CurrentUserName;
+                var result = service.ConfirmSamtecUnsigned(document, attemptId, revision, operatorName, reference);
+                return result.State.ToString();
+            }
+        }
+
+        internal static InvoiceWorkflowResult ResumeIssuance(Guid id, Guid? confirmedAttempt = null,
+            long? confirmedRevision = null, string confirmedPayloadHash = null, decimal? reviewedFuelQuantity = null)
         {
             if (new SqlHeatingCorrectionStore(sql.Value).IsChild(id,true))
                 throw new InvalidOperationException("Η επανέκδοση συνεχίζεται μόνο από την παρτίδα διόρθωσης επιδόματος θέρμανσης.");
@@ -644,14 +714,27 @@ namespace ASFuelControl.Windows.Threads
             {
                 var status = ReadStatus(id);
                 if (status.Snapshot == null) throw new InvalidOperationException("Απαιτείται αποθηκευμένη κοινή ροή.");
+                if (confirmedAttempt.HasValue)
+                {
+                    var signing = status.Attempts.LastOrDefault(a => a.Family == "Signing");
+                    if (signing?.AttemptId != confirmedAttempt || signing.Revision != confirmedRevision ||
+                        (!reviewedFuelQuantity.HasValue && !InvoiceWorkflowService.IsConfirmedUnsignedSamtec(signing)) || status.Snapshot.Signing?.PayloadSha256 != confirmedPayloadHash)
+                    {
+                        throw new InvalidOperationException("Η προσπάθεια ή το αποθηκευμένο αίτημα άλλαξε. Ανανεώστε το παραστατικό.");
+                    }
+                }
                 if (status.Attempts.Any(a => a.Family == "Print" || a.Family == "Cancellation")) throw new InvalidOperationException("Η έκδοση έχει ήδη ολοκληρωθεί ή ακυρωθεί. Ελέγξτε το ιστορικό.");
+                if (reviewedFuelQuantity.HasValue && confirmedAttempt.HasValue && confirmedRevision.HasValue)
+                {
+                    return workflow.Value.ProcessReviewedFuelQuantity(id, confirmedAttempt.Value, confirmedRevision.Value, confirmedPayloadHash, reviewedFuelQuantity.Value);
+                }
                 if (status.State("Signing") == "Prepared")
                 {
                     if (status.Attempts.Any(a => a.Family != "Signing")) throw new InvalidOperationException("Υπάρχει άλλη εξωτερική προσπάθεια. Απαιτείται έλεγχος.");
                     SigningService().ResumePrepared(new FiscalDocumentReference(FiscalDocumentKind.Invoice,id));
                     status = ReadStatus(id);
                 }
-                RecoverStaleDirectPumpDispatchDate(id,lease,status);
+                if (!confirmedAttempt.HasValue) RecoverStaleDirectPumpDispatchDate(id,lease,status);
                 bool retryableSigning = status.State("Signing") == "Rejected" ||
                     status.State("Signing") == "FailedBeforeDispatch";
                 bool retryableSubmission = status.State("Submission") == "Rejected" ||
@@ -830,6 +913,21 @@ namespace ASFuelControl.Windows.Threads
             }
 
             InvoiceWorkflowSnapshot regenerated;
+            if (status.Snapshot.SignedMyData != null)
+            {
+                using (var lease = sql.Value.EnterInvoice(id))
+                using (var db = new Data.DatabaseModel(Properties.Settings.Default.DBConnection))
+                {
+                    RequireSignedMyDataAdmin(db);
+                    var history = new SqlFiscalHistoryStore(sql.Value);
+                    var latest = history.Load(lease, FiscalJournalFamily.Submission).LastOrDefault();
+                    if (latest?.AttemptId != previous.AttemptId || latest.Revision != previous.Revision)
+                        throw new InvalidOperationException("Η προσπάθεια άλλαξε. Ανανεώστε το ιστορικό διαβίβασης.");
+                    var service = new ProviderSubmissionService(sql.Value, new CurrentCredentials());
+                    service.AuthorizeResend(id, Program.CurrentUserName, "Επιβεβαιωμένη επανάληψη του αποθηκευμένου σημασμένου παραστατικού στο myDATA.");
+                    return workflow.Value.Process(id, null, false, retryRejected: true);
+                }
+            }
             using (var lease = sql.Value.EnterInvoice(id))
             {
                 var currentSource = new Source(false);
@@ -1027,6 +1125,7 @@ namespace ASFuelControl.Windows.Threads
                 if (long.TryParse(response.Mark,out mark) && mark > 0)
                 {
                     var row = db.MyDataInvoices.SingleOrDefault(i => i.InvoiceId == invoiceId);
+                    SharedInvoicePrinting.RestoreIlydaProviderUrl(invoiceId, row, response);
                     if (row == null) { row = new Data.MyDataInvoice { MyDataInvoiceId = Guid.NewGuid(),InvoiceId = invoiceId,DateTimeSent = DateTime.Now }; db.Add(row); }
                     row.Mark = mark; row.Uid = response.Uid; row.Status = 3; row.QrCodeUrl = response.QrCodeUrl;
                     row.VerificationHash = response.VerificationHash; row.ProviderUrl = response.ProviderUrl;

@@ -32,15 +32,20 @@ namespace ASFuelControl.Reports
             this.DBConnectionString = connString;
             InitializeComponent();
             this.db = new Data.DatabaseModel(connString);
-            this.FormClosed += new FormClosedEventHandler(ReportViewerForm_FormClosed);
         }
 
-        void ReportViewerForm_FormClosed(object sender, FormClosedEventArgs e)
+        private void DisposeReportResources()
         {
             foreach (IDisposable disp in this.disposableObject)
+            {
                 disp.Dispose();
-            this.db.Dispose();
-            this.reportViewer1.Dispose();
+            }
+            this.disposableObject.Clear();
+            if (db != null)
+            {
+                db.Dispose();
+                db = null;
+            }
         }
 
         public void InvoicePerDayReport()
@@ -107,61 +112,26 @@ namespace ASFuelControl.Reports
                     return;
                 if (ssf.SelectedShift == Guid.Empty)
                     return;
-                Guid invoiceTypeId = Data.Implementation.OptionHandler.Instance.GetGuidOption("LiterCheckInvoiceType", Guid.Empty);
-                try
-                {
-                    Reports.ShiftReport report = new Reports.ShiftReport();
-                    //report.DataSource = 
+                ShiftReport(ssf.SelectedShift);
+            }
+        }
 
-
-
-                    Telerik.Reporting.OpenAccessDataSource openAccessDataSource = new Telerik.Reporting.OpenAccessDataSource(db, "Shifts");
-
-                    Reports.ShiftReportFuelType subReport1 = new Reports.ShiftReportFuelType();
-                    Reports.ShiftReportDispenser subReport2 = new Reports.ShiftReportDispenser();
-                    Reports.ShiftLiterCheck subReport3 = new Reports.ShiftLiterCheck();
-
-                    var q1 = db.SalesTransactions.Where(s => s.ShiftId.HasValue && s.ShiftId == ssf.SelectedShift);
-                    var q2 = db.InvoiceLines.Where(s => s.SalesTransaction.ShiftId.HasValue && s.SalesTransaction.ShiftId == ssf.SelectedShift && s.Invoice.InvoiceTypeId == invoiceTypeId);
-
-                    Telerik.Reporting.ObjectDataSource ds1 = new Telerik.Reporting.ObjectDataSource();
-                    ds1.DataSource = q1;
-                    ds1.DataMember = "";
-
-                    Telerik.Reporting.ObjectDataSource ds2 = new Telerik.Reporting.ObjectDataSource();
-                    ds2.DataSource = q2;
-                    ds2.DataMember = "";
-
-                    subReport1.DataSource = ds1;
-                    subReport2.DataSource = ds1;
-                    subReport3.DataSource = ds2;
-
-                    ((Telerik.Reporting.SubReport)report.Items["detail"].Items["subReport1"]).ReportSource = subReport1;
-                    ((Telerik.Reporting.SubReport)report.Items["detail"].Items["subReport2"]).ReportSource = subReport2;
-                    ((Telerik.Reporting.SubReport)report.Items["detail"].Items["subReport3"]).ReportSource = subReport3;
-                    subReport1.ReportParameters[0].Value = ssf.SelectedShift.ToString();
-                    subReport2.ReportParameters[0].Value = ssf.SelectedShift.ToString();
-                    subReport3.ReportParameters[0].Value = ssf.SelectedShift.ToString();
-                    subReport3.ReportParameters[1].Value = invoiceTypeId.ToString().ToLower();
-
-                    report.DataSource = openAccessDataSource;
-
-                    //((Telerik.Reporting.OpenAccessDataSource)report.DataSource).ConnectionString = Properties.Settings.Default.DBConnection;
-                    report.ReportParameters[0].Value = ssf.SelectedShift.ToString();
-
-                    this.reportViewer1.ReportSource = report;
-                    this.reportViewer1.RefreshReport();
-
-                    disposableObject.Add(report);
-                    disposableObject.Add(ds1);
-                    disposableObject.Add(ds2);
-                    disposableObject.Add(subReport1);
-                    disposableObject.Add(subReport2);
-                    disposableObject.Add(subReport3);
-                }
-                catch
-                {
-                }
+        public bool ShiftReport(Guid shiftId)
+        {
+            try
+            {
+                var shift = db.Shifts.Single(s => s.ShiftId == shiftId);
+                var payments = Data.Implementation.ShiftSalesTotalsCalculator.Calculate(db, shift);
+                var report = ReportHelper.CreateShiftReport(db, shift, payments);
+                disposableObject.Add(report);
+                reportViewer1.ReportSource = report;
+                reportViewer1.RefreshReport();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "Αποτυχία δημιουργίας αναφοράς βάρδιας", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
             }
         }
 

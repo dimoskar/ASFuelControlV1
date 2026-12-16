@@ -10,6 +10,7 @@ namespace Exedron.Invoicing.Core
 
     public static class ProviderPaymentAttemptStates
     {
+        public const string Superseded = "Superseded";
         public const string Prepared = "Prepared";
         public const string SignatureReady = "SignatureReady";
         public const string SignaturePending = "SignaturePending";

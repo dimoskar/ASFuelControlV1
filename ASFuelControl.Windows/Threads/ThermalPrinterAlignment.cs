@@ -3,9 +3,62 @@ using System.Drawing;
 using System.Security.Cryptography;
 using System.Text;
 using ASFuelControl.Data.Implementation;
+using Newtonsoft.Json;
 
 namespace ASFuelControl.Windows.Threads
 {
+    internal struct ThermalJobMargins
+    {
+        private const string OptionKey = "ThermalPrintMarginsMm";
+        internal const decimal LimitMm = 20m;
+
+        [JsonConstructor]
+        public ThermalJobMargins(decimal leftMm, decimal rightMm)
+        {
+            if (leftMm < -LimitMm || leftMm > LimitMm || rightMm < -LimitMm || rightMm > LimitMm)
+                throw new ArgumentException("Τα θερμικά περιθώρια πρέπει να είναι μεταξύ -20 και +20 mm.");
+            LeftMm = leftMm;
+            RightMm = rightMm;
+        }
+
+        public decimal LeftMm { get; }
+        public decimal RightMm { get; }
+
+        internal static ThermalJobMargins Load()
+        {
+            string value = OptionHandler.Instance.GetOption(OptionKey);
+            return string.IsNullOrEmpty(value) ? default(ThermalJobMargins) : JsonConvert.DeserializeObject<ThermalJobMargins>(value);
+        }
+
+        internal void Save()
+        {
+            string value = JsonConvert.SerializeObject(this);
+            OptionHandler.Instance.SetOption(OptionKey, value);
+        }
+
+        internal RectangleF Apply(RectangleF page, RectangleF printableArea, float calibrationPaperHeight = 0F)
+        {
+            if (LeftMm == 0m && RightMm == 0m)
+                return page;
+
+            float left = (float)(LeftMm / 0.254m);
+            float right = (float)(RightMm / 0.254m);
+            float availableWidth = page.Width - left - right;
+            if (availableWidth <= 0F || page.Width <= 0F || page.Height <= 0F)
+                throw new InvalidOperationException("Τα περιθώρια δεν αφήνουν χώρο για θερμική εκτύπωση.");
+
+            // A negative margin can request enlargement. Preserve square QR modules
+            // and keep the footer within the available paper height.
+            float layoutHeight = Math.Max(page.Height, calibrationPaperHeight);
+            float availableHeight = Math.Max(layoutHeight, printableArea.Bottom - page.Top);
+            float scale = Math.Min(availableWidth / page.Width, availableHeight / layoutHeight);
+            float width = page.Width * scale;
+            float height = page.Height * scale;
+            float x = page.Left + left + (availableWidth - width) / 2F;
+            return new RectangleF(x, page.Top, width, height);
+        }
+    }
+
     internal static class ThermalPrinterAlignment
     {
         internal static float CenteredLeft(RectangleF printableArea, float pageWidth, decimal offsetMm)
@@ -43,11 +96,11 @@ namespace ASFuelControl.Windows.Threads
             OptionHandler.Instance.SetOption(key, value);
         }
 
-        internal static void PrintCalibration(SharedPrinterProfile profile, decimal offsetMm)
+        internal static void PrintCalibration(SharedPrinterProfile profile, decimal offsetMm, ThermalJobMargins margins)
         {
             byte[] page = RenderCalibration(profile, offsetMm);
             byte[][] pages = { page };
-            SharedInvoicePrinting.PrintPages(profile, SharedInvoicePrinting.Format, pages, "Thermal calibration", offsetMm);
+            SharedInvoicePrinting.PrintPages(profile, SharedInvoicePrinting.Format, pages, "Thermal calibration", offsetMm, margins);
         }
 
         internal static byte[] RenderCalibration(SharedPrinterProfile profile, decimal offsetMm)

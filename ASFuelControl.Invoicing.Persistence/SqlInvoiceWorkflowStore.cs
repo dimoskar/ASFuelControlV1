@@ -40,6 +40,24 @@ namespace ASFuelControl.Invoicing.Persistence
                 return true;
             });
         }
+        public void AttachSignedMyData(IFiscalDocumentLease lease, byte[] original, byte[] updated, string signature)
+        {
+            RequireInvoice(lease);
+            string originalHash = original == null ? null : SqlFiscalDatabase.Hash(original);
+            string updatedHash = SqlFiscalDatabase.Hash(updated);
+            bool Attach(SqlFiscalDatabase.Lease held, System.Data.SqlClient.SqlTransaction transaction)
+            {
+                using (var command = SqlFiscalDatabase.Command(held.Connection, transaction, SqlStatements.AttachSignedMyData,
+                    "@id", lease.Document.DocumentId, "@expected", original, "@expectedHash", originalHash,
+                    "@payload", updated, "@hash", updatedHash, "@token", lease.FencingToken, "@now", DateTime.UtcNow, "@signature", signature))
+                {
+                    command.ExecuteNonQuery();
+                }
+                return true;
+            }
+            database.Locked(lease, Attach);
+        }
+
         // Authentication can fail before the first attempt is created. Only that
         // unused connection may follow configuration changes; invoice input stays frozen.
         public byte[] RefreshProviderConnection(IFiscalDocumentLease lease, byte[] expectedSnapshot, string providerJson)
@@ -175,8 +193,25 @@ namespace ASFuelControl.Invoicing.Persistence
                 return replacementSnapshot;
             });
         }
+        public Guid? PaymentChangeCandidate(IFiscalDocumentLease lease)
+        {
+            Guid? Review(SqlFiscalDatabase.Lease held, System.Data.SqlClient.SqlTransaction transaction)
+            {
+                return SqlProviderPaymentStore.ReviewPaymentChange(database, held, transaction, null, null);
+            }
+
+            return database.Locked<Guid?>(lease, Review);
+        }
+
         public byte[] ChangePaymentMethod(IFiscalDocumentLease lease, byte[] expectedSnapshot,
             byte[] replacementSnapshot, int previousPaymentType, int paymentType)
+        {
+            return ChangePaymentMethod(lease, expectedSnapshot, replacementSnapshot, previousPaymentType, paymentType, null, null);
+        }
+
+        public byte[] ChangePaymentMethod(IFiscalDocumentLease lease, byte[] expectedSnapshot,
+            byte[] replacementSnapshot, int previousPaymentType, int paymentType,
+            Guid? confirmedAttemptId, string confirmedBy)
         {
             RequireInvoice(lease);
             if (previousPaymentType == paymentType)
@@ -186,6 +221,14 @@ namespace ASFuelControl.Invoicing.Persistence
             if ((expectedSnapshot == null) != (replacementSnapshot == null))
                 throw new ArgumentException("Both workflow snapshots must either be supplied or omitted.");
             return database.Locked(lease,(held,tx) => {
+                if (confirmedAttemptId.HasValue)
+                {
+                    if (expectedSnapshot == null || string.IsNullOrWhiteSpace(confirmedBy))
+                        throw new InvalidOperationException("Απαιτούνται αποθηκευμένο παραστατικό και επιβεβαίωση χειριστή.");
+                    Guid? candidate = SqlProviderPaymentStore.ReviewPaymentChange(database, held, tx, confirmedAttemptId, confirmedBy);
+                    if (candidate != confirmedAttemptId)
+                        throw new InvalidOperationException("Τα στοιχεία της πληρωμής άλλαξαν. Ανανεώστε το παραστατικό.");
+                }
                 if (expectedSnapshot == null)
                 {
                     using (var command = SqlFiscalDatabase.Command(held.Connection,tx,

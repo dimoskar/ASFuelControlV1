@@ -464,7 +464,7 @@ namespace ASFuelControl.Windows.Threads
             }
         }
         internal static InvoiceWorkflowResult Process(Guid id, bool print = true, string reason = null,
-            string selectedPrinter = null, bool automaticSamtecAmountCorrection = false)
+            string selectedPrinter = null, bool automatic = false)
         {
             if (new SqlHeatingCorrectionStore(sql.Value).IsChild(id,true))
                 return ResumeHeatingCorrection(id);
@@ -486,8 +486,8 @@ namespace ASFuelControl.Windows.Threads
                         status.State("Submission") == "Rejected";
                 }
             }
-            return automaticSamtecAmountCorrection && !retryRecoveredSubmission
-                ? workflow.Value.ProcessAutomaticSamtecAmountCorrection(id,source,print,reason,destination)
+            return automatic
+                ? workflow.Value.ProcessAutomatic(id,source,print,reason,destination,retryRecoveredSubmission)
                 : workflow.Value.Process(id,source,print,reason,recoveredDispatch,false,destination);
         }
         internal static InvoiceWorkflowResult SubmitPrintedInvoice(Guid id)
@@ -637,18 +637,7 @@ namespace ASFuelControl.Windows.Threads
                     }
                     if (route.Provider != null)
                     {
-                        var mapping = JsonConvert.DeserializeObject<MappingContext>(JsonConvert.SerializeObject(config.Mapping));
-                        if (mapping == null) throw new InvalidOperationException("Explicit mapping configuration is required.");
-                        // The same host company fields are used by CreateInvoiceText.
-                        // Freeze them in this snapshot, rather than printing a different
-                        // issuer from a separately maintained JSON company definition.
-                        mapping.Company = ReadHostCompany();
-                        mapping.Environment = route.Provider.TestMode ? FiscalEnvironment.Test : FiscalEnvironment.Production;
-                        var provider = new ProviderSubmissionService(sql.Value, config);
-                        foreach (var parent in invoice.ParentInvoiceRelations.Where(relation =>
-                            relation.IsExternalFiscalCorrelation))
-                            mapping.Parents[parent.ParentInvoiceId] = provider.LoadParentEvidence(parent.ParentInvoiceId);
-                        value.Invoice = new HostInvoiceMapper().Map(invoice, mapping);
+                        value.Invoice = MapSavedInvoice(invoice, config, route.Provider);
                         // If a direct-pump invoice-delivery could not be issued on
                         // its transaction day, its first electronic dispatch uses
                         // the actual recovery time. The host invoice date and the
@@ -817,12 +806,20 @@ namespace ASFuelControl.Windows.Threads
                 var response = result.Response;
                 if (response != null)
                 {
-                    InvoiceProviderEvidenceProjection.Apply(invoice, response,
-                        result.FiscalQrCodeUrl);
+                    if (result.PreserveDeviceEvidence)
+                    {
+                        if (string.IsNullOrWhiteSpace(invoice.InvoiceSignature)) invoice.InvoiceSignature = response.InvoiceSignature;
+                        if (string.IsNullOrWhiteSpace(invoice.QRCodeData)) invoice.QRCodeData = result.FiscalQrCodeUrl;
+                    }
+                    else
+                    {
+                        InvoiceProviderEvidenceProjection.Apply(invoice, response, result.FiscalQrCodeUrl);
+                    }
                     long mark;
                     if (long.TryParse(response.Mark, out mark) && mark > 0)
                     {
                         var row = db.MyDataInvoices.SingleOrDefault(i => i.InvoiceId == invoiceId);
+                        SharedInvoicePrinting.RestoreIlydaProviderUrl(invoiceId, row, response);
                         if (row == null) { row = new Data.MyDataInvoice { MyDataInvoiceId = Guid.NewGuid(), InvoiceId = invoiceId, DateTimeSent = DateTime.Now }; db.Add(row); }
                         row.Mark = mark; row.Uid = response.Uid; row.Status = 3;
                         row.QrCodeUrl = response.QrCodeUrl; row.VerificationHash = response.VerificationHash;

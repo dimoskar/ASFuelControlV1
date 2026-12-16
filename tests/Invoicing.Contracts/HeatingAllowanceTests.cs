@@ -13,10 +13,34 @@ internal static partial class Program
     private static void HeatingAllowance(string culture)
     {
         foreach (var code in new[] { "30", "31" })
-        foreach (var type in new[] { "1.1", "1.4", "1.6", "5.1", "5.2", "11.1", "11.4" })
+        foreach (var type in new[] { "1.1", "1.4", "1.6", "11.1" })
             Test(culture + " heating category " + type + " / fuel " + code, () =>
                 CheckHeatingPayloads(HeatingModel(type, code), true));
 
+        foreach (var code in new[] { "30", "31" })
+        foreach (var type in new[] { "5.1", "5.2", "11.4" })
+        {
+            void CheckCredit()
+            {
+                var credit = HeatingModel(type, code);
+                credit.CounterPart.Address.Street = null;
+                CheckHeatingPayloads(credit, true, false);
+            }
+            Test(culture + " financial heating credit " + type + " / fuel " + code, CheckCredit);
+        }
+        void CheckExplicitDeliveryCredit()
+        {
+            var credit = HeatingModel("5.2", "30");
+            credit.InvoiceHeader.DeliveryNote = true;
+            CheckHeatingPayloads(credit, true);
+            credit.CounterPart.Address.Street = null;
+            void BuildDelivery()
+            {
+                WorkflowInvoiceXml.BuildForDirectMyData(credit);
+            }
+            Throws<ProviderInvoiceValidationException>(BuildDelivery);
+        }
+        Test(culture + " credit with explicit delivery validates its address", CheckExplicitDeliveryCredit);
         foreach (var supply in new[] { null, "", "  \t\r\n" })
             Test(culture + " heating category omitted for blank supply [" + supply + "]", () => {
                 var model = HeatingModel("11.1", "30"); model.CounterPart.SupplyAccountNo = supply;
@@ -57,7 +81,7 @@ internal static partial class Program
             CheckHeatingPayloads(model, true);
         });
         Test(culture + " heating classification does not leak into a subsequent serialization", () => {
-            var model = HeatingModel("11.4", "30"); CheckHeatingPayloads(model, true);
+            var model = HeatingModel("11.4", "30"); CheckHeatingPayloads(model, true, false);
             model.CounterPart.SupplyAccountNo = null; CheckHeatingPayloads(model, false);
         });
         Test(culture + " Ilyda normalizes category in custom embedded XML", () => {
@@ -101,12 +125,18 @@ internal static partial class Program
         return model;
     }
 
-    private static void CheckHeatingPayloads(InvoiceModel model, bool expected)
+    private static void CheckHeatingPayloads(InvoiceModel model, bool expected, bool? delivery = null)
     {
+        bool expectDelivery = delivery ?? expected;
         var before = JsonConvert.SerializeObject(model);
         Equal<int?>(expected ? (int?)11 : null, MyDataHeaderFields.SpecialInvoiceCategory(model));
         var direct = Factory.CreatePayloadMapper(InvoiceProviderCatalog.MyDataKey).Serialize(model, Guid.NewGuid());
-        CheckHeatingXml(direct, expected);
+        CheckHeatingXml(direct, expected, expectDelivery);
+        if (model.InvoiceHeader.InvoiceType == "5.1")
+        {
+            var originalMark = XDocument.Parse(direct).Descendants(Ns + "correlatedInvoices").Single().Value;
+            Equal("123456", originalMark);
+        }
         Equal(before, JsonConvert.SerializeObject(model));
 
         var itimologia = JObject.Parse(Factory.CreatePayloadMapper(InvoiceProviderCatalog.ITimologiaKey).Serialize(model, Guid.NewGuid()));
@@ -117,6 +147,10 @@ internal static partial class Program
         if (expected)
         {
             Equal(JTokenType.String, category.Type); Equal("11", (string)category);
+        }
+        else Check(category == null, "iTimologia must omit the ineligible category.");
+        if (expectDelivery)
+        {
             Equal(JTokenType.Boolean, deliveryNote.Type); Equal(true, (bool)deliveryNote);
             Equal(JTokenType.Integer, movePurpose.Type); Equal(1, (int)movePurpose);
             Check(deliveryHeader?["loading_address"]?["city"] != null, "iTimologia loading address is missing.");
@@ -124,8 +158,7 @@ internal static partial class Program
         }
         else
         {
-            Check(category == null, "iTimologia must omit the property, not send null or zero.");
-            Check(deliveryNote == null, "iTimologia must omit the derived delivery flag when category 11 is absent.");
+            Check(deliveryNote == null && movePurpose == null && deliveryHeader == null, "Unexpected iTimologia delivery fields.");
         }
         Equal(before, JsonConvert.SerializeObject(model));
 
@@ -134,10 +167,12 @@ internal static partial class Program
         if (expected)
         {
             Equal(JTokenType.Integer, category.Type); Equal(11, (int)category);
-            Check(ilyda["delivery"]?["deliveryAddress"]?["deliveryCity"] != null, "Ilyda delivery address is missing.");
         }
         else Check(category == null && ilyda["aadeData"] == null, "Ilyda must omit the category and unnecessary aadeData.");
-        CheckHeatingXml(EmbeddedXml(ilyda), expected);
+        if (expectDelivery) Check(ilyda["delivery"]?["deliveryAddress"]?["deliveryCity"] != null, "Ilyda delivery address is missing.");
+        else Check(ilyda["delivery"] == null, "Unexpected Ilyda delivery address.");
+        var embedded = EmbeddedXml(ilyda);
+        CheckHeatingXml(embedded, expected, expectDelivery);
         Equal(before, JsonConvert.SerializeObject(model));
     }
 
@@ -147,7 +182,7 @@ internal static partial class Program
         return Encoding.UTF8.GetString(Convert.FromBase64String((string)attachment["reference"]));
     }
 
-    private static void CheckHeatingXml(string xml, bool expected)
+    private static void CheckHeatingXml(string xml, bool expected, bool? delivery = null)
     {
         MyDataSchema.Validate(xml);
         var header = XDocument.Parse(xml).Descendants(Ns + "invoiceHeader").Single();
@@ -159,8 +194,9 @@ internal static partial class Program
             Equal(Ns + "fuelInvoice", ((XElement)categories[0].PreviousNode).Name);
         }
         var deliveryNotes = header.Elements(Ns + "isDeliveryNote").ToArray();
-        Equal(expected ? 1 : 0, deliveryNotes.Length);
-        if (expected)
+        bool expectDelivery = delivery ?? expected;
+        Equal(expectDelivery ? 1 : 0, deliveryNotes.Length);
+        if (expectDelivery)
         {
             Equal("true", deliveryNotes[0].Value);
             Equal("1", header.Elements(Ns + "movePurpose").Single().Value);
@@ -168,5 +204,6 @@ internal static partial class Program
             Check(deliveryHeader.Element(Ns + "loadingAddress")?.Element(Ns + "city") != null, "XML loading address is missing.");
             Check(deliveryHeader.Element(Ns + "deliveryAddress")?.Element(Ns + "city") != null, "XML delivery address is missing.");
         }
+        else Check(!header.Elements(Ns + "movePurpose").Any() && !header.Elements(Ns + "otherDeliveryNoteHeader").Any(), "Unexpected myDATA delivery fields.");
     }
 }

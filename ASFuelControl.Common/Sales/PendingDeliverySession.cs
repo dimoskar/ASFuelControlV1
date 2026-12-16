@@ -20,6 +20,7 @@ namespace ASFuelControl.Common.Sales
             public bool SaleSaved;
             public bool ManualRead;
             public DateTime NextMeterRequest;
+            public DateTime MeterWarningAfter;
             public bool SawWork;
             public decimal ObservedVolume;
             public decimal ObservedAmount;
@@ -32,6 +33,7 @@ namespace ASFuelControl.Common.Sales
         private readonly FuelPoint pump;
         private readonly IPendingDeliveryStore store;
         private readonly List<Entry> entries = new List<Entry>();
+        private readonly Dictionary<int, PendingDelivery> lastClosed = new Dictionary<int, PendingDelivery>();
         private readonly Queue<FuelPointValues> captures = new Queue<FuelPointValues>();
         private readonly HashSet<Nozzle> deferredMeterReads = new HashSet<Nozzle>();
         private readonly object restoreSync = new object();
@@ -198,12 +200,33 @@ namespace ASFuelControl.Common.Sales
             {
                 if (end < 0)
                     end = null;
+                // A late Work/lift can assign a new ID to the previous display.
+                // Only discard a repeat after the first close is durable. A changed
+                // end, different opening or conflicting display still needs review.
+                PendingDelivery previous;
+                if (end.HasValue && !row.EndTotal.HasValue && !row.RecoveringSavedSale &&
+                    lastClosed.TryGetValue(row.Nozzle, out previous) && previous.Id != row.Id &&
+                    previous.EndTotal == end && (!row.Opening.HasValue || row.Opening == previous.Opening) &&
+                    (volume == 0 || volume == previous.Volume) && (amount == 0 || amount == previous.Amount))
+                {
+                    if (!Release(row.Id, true))
+                        throw new InvalidOperationException("Could not reconcile repeated delivery evidence.");
+                    return;
+                }
                 store.SaveClose(row, volume, amount, end, review);
+                if (!row.Closing && !end.HasValue && pump.ProtocolTracksOpening)
+                {
+                    var entry = OpenEntry(row.Nozzle);
+                    if (entry != null)
+                        entry.MeterWarningAfter = DateTime.UtcNow.AddSeconds(8);
+                }
                 row.Volume = volume;
                 row.Amount = amount;
                 row.EndTotal = end;
                 row.NeedsReview = review;
                 row.Closing = true;
+                if (end.HasValue)
+                    lastClosed[row.Nozzle] = row;
             }
         }
 
@@ -245,13 +268,13 @@ namespace ASFuelControl.Common.Sales
                     FlushCaptures();
                     foreach (var entry in entries)
                     {
-                        if (!entry.Delivery.EndTotal.HasValue && (entry.Restored || entry.Delivery.Closing || entry.SawWork || entry.Delivery.Nozzle != nozzle.Index))
+                        if (entry.Delivery.Nozzle == nozzle.Index && !entry.Delivery.EndTotal.HasValue && (entry.Restored || entry.Delivery.Closing || entry.SawWork))
                         {
                             RequestClosingMeter(entry);
                             return false;
                         }
                     }
-                    if (entries.Any(e => e.Delivery.EndTotal.HasValue && !e.SaleSaved))
+                    if (entries.Any(e => e.Delivery.Nozzle == nozzle.Index && e.Delivery.EndTotal.HasValue && !e.SaleSaved))
                         return false;
                     if (pump.ProtocolTracksOpening)
                         return true;
@@ -277,14 +300,19 @@ namespace ASFuelControl.Common.Sales
                 {
                     if (!loaded)
                         return DeliveryAuthorizationState.Checking;
-                    if (captures.Any(v => !v.Sale.HasClosingMeter))
+                    int number = pump.ActiveNozzleIndex + 1;
+                    if (captures.Any(v => (number == 0 || v.ActiveNozzle == number) && !v.Sale.HasClosingMeter))
                         return DeliveryAuthorizationState.MeterUnavailable;
                     foreach (var entry in entries)
                     {
-                        if (NeedsClosingMeter(entry))
+                        if ((number == 0 || entry.Delivery.Nozzle == number) && NeedsClosingMeter(entry))
+                        {
+                            if (DateTime.UtcNow < entry.MeterWarningAfter)
+                                return DeliveryAuthorizationState.Checking;
                             return DeliveryAuthorizationState.MeterUnavailable;
+                        }
                     }
-                    if (captures.Count > 0 || entries.Any(e => e.Delivery.EndTotal.HasValue && !e.SaleSaved))
+                    if (captures.Any(v => number == 0 || v.ActiveNozzle == number) || entries.Any(e => (number == 0 || e.Delivery.Nozzle == number) && e.Delivery.EndTotal.HasValue && !e.SaleSaved))
                         return DeliveryAuthorizationState.WaitingForSaleSave;
                     if (DateTime.UtcNow < retryAfter)
                         return DeliveryAuthorizationState.Checking;

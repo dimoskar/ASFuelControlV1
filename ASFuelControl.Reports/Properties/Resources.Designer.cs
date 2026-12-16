@@ -69,5 +69,13 @@ namespace ASFuelControl.Reports.Properties {
                 return ((System.Drawing.Bitmap)(obj));
             }
         }
+
+        internal static System.Drawing.Bitmap PrinterSmall {
+            get
+            {
+                object image = ResourceManager.GetObject("PrinterSmall", resourceCulture);
+                return (System.Drawing.Bitmap)image;
+            }
+        }
     }
 }

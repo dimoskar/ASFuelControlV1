@@ -21,6 +21,7 @@ namespace ASFuelControl.Windows.UI.SettingForms
         private RadDropDownList sharedPrinterName, sharedThermalPrinterName, sharedNonThermalPaperSize;
         private RadSpinEditor sharedPaperWidth, sharedPaperHeight, sharedCopies,
             sharedFontSize, sharedThermalDpi;
+        private RadSpinEditor thermalLeftMargin, thermalRightMargin;
         private RadCheckBox sharedPrintBalances, sharedPrintAlerts, sharedPrintOtherReports;
 
         private void InitializeSharedPrinter()
@@ -57,7 +58,7 @@ namespace ASFuelControl.Windows.UI.SettingForms
                 RowCount = 3, AutoScroll = true, Margin = new Padding(0), Padding = new Padding(0) };
             printingLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             printingLayout.RowStyles.Add(new RowStyle(SizeType.Absolute,135));
-            printingLayout.RowStyles.Add(new RowStyle(SizeType.Absolute,230));
+            printingLayout.RowStyles.Add(new RowStyle(SizeType.Absolute,340));
             printingLayout.RowStyles.Add(new RowStyle(SizeType.Absolute,175));
             printing.Controls.Add(printingLayout);
 
@@ -78,6 +79,12 @@ namespace ASFuelControl.Windows.UI.SettingForms
             thermalFields.Row("Εφεδρικός εκτυπωτής",sharedThermalPrinterName);
             sharedPaperWidth = thermalFields.Row("Πλάτος χαρτιού (mm)",Millimetres(p.WidthHundredths,200,1200));
             sharedPaperHeight = thermalFields.Row("Μήκος χαρτιού (mm)",Millimetres(p.HeightHundredths,400,2000));
+            ThermalJobMargins margins = ThermalJobMargins.Load();
+            thermalLeftMargin = MarginEditor(margins.LeftMm);
+            thermalRightMargin = MarginEditor(margins.RightMm);
+            thermalFields.Row("Αριστερό περιθώριο (mm)", thermalLeftMargin);
+            thermalFields.Row("Δεξί περιθώριο (mm)", thermalRightMargin);
+            thermalFields.Note("0 mm: αρχική διάταξη. Θετική τιμή προς τα μέσα, αρνητική προς τα έξω.\r\nΤα περιθώρια ισχύουν για όλους τους θερμικούς εκτυπωτές.");
             RadSpinEditor thermalDpiEditor = Number(p.ThermalDpi, 100, 600);
             sharedThermalDpi = thermalFields.Row("Ανάλυση θερμικού (DPI)",
                 thermalDpiEditor);
@@ -154,7 +161,8 @@ namespace ASFuelControl.Windows.UI.SettingForms
                         WidthHundredths = ToHundredthsOfInch(sharedPaperWidth.Value),
                         HeightHundredths = ToHundredthsOfInch(sharedPaperHeight.Value)
                     };
-                    ThermalPrinterAlignment.PrintCalibration(profile, offset.Value);
+                    var margins = new ThermalJobMargins(thermalLeftMargin.Value, thermalRightMargin.Value);
+                    ThermalPrinterAlignment.PrintCalibration(profile, offset.Value, margins);
                 }
                 catch (Exception ex)
                 {
@@ -175,6 +183,18 @@ namespace ASFuelControl.Windows.UI.SettingForms
                     RadMessageBox.Show(ex.Message, "Ευθυγράμμιση", MessageBoxButtons.OK, RadMessageIcon.Error);
                 }
             }
+        }
+
+        private static RadSpinEditor MarginEditor(decimal value)
+        {
+            return new RadSpinEditor
+            {
+                Minimum = -ThermalJobMargins.LimitMm,
+                Maximum = ThermalJobMargins.LimitMm,
+                Increment = 0.1m,
+                DecimalPlaces = 1,
+                Value = value
+            };
         }
 
         private static RadSpinEditor Number(decimal value,decimal min,decimal max)
@@ -285,6 +305,8 @@ namespace ASFuelControl.Windows.UI.SettingForms
                     else value.Documents.Remove(kind);
                 }
                 sharedPrinterRevision = SharedInvoicingSettings.Save(value,sharedPrinterRevision);
+                var margins = new ThermalJobMargins(thermalLeftMargin.Value, thermalRightMargin.Value);
+                margins.Save();
                 optionHandler.SetOption("InvoicePageSetting",value.DefaultPrinter.NonThermalPaperSize);
                 optionHandler.SetOption(SharedInvoicingSettings.LaserCopiesOption,value.DefaultPrinter.LaserCopies);
                 optionHandler.SetOption("PrintBalancelsOnPrinter",sharedPrintBalances.IsChecked);

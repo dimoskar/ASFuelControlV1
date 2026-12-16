@@ -531,6 +531,7 @@ namespace ASFuelControl.Windows.Threads
                     return;
                 }
                 Common.Sales.SaleData sale = new Common.Sales.SaleData();
+                sale.IsManualRecovery = true;
                 sale.ErrorResolving = false;
                 sale.FuelTypeDescription = nozzle.FuelType.Name;
                 try
@@ -768,6 +769,8 @@ namespace ASFuelControl.Windows.Threads
                         continue;
                     VirtualNozzle vNozzle = this.controllerThread.AddNozzle(dispenser.DispenserId, nozzle.NozzleId, nozzle.OrderId, nozzle.OfficialNozzleNumber, nozzle.NozzleIndex.Value, nozzle.NozzleState, nozzle.NozzleSocket);
                     vNozzle.ParentDispenser = vDisp;
+                    bool requiresStartupMeter = vDisp.IsValid && vDisp.Controller != null && vDisp.Controller.ControllerType == Common.Enumerators.ControllerTypeEnum.DartMithra;
+                    NozzleSalePersistenceCoordinator.SetStartupMeterPending(nozzle.NozzleId, requiresStartupMeter);
                     vNozzle.CurrentSaleUnitPrice = nozzle.FuelType.CurrentPrice;
                     if (nozzle.FuelType != null)
                     {
@@ -780,24 +783,12 @@ namespace ASFuelControl.Windows.Threads
                     vNozzle.TotalVolumeCounter = nozzle.TotalCounter;
                     vNozzle.LastVolumeCounter = nozzle.LastValidTotalizer;
                     vNozzle.SerialNumber = nozzle.SerialNumber;
-                    var unresolved = this.database.SalesTransactions.Where(s => s.NozzleId == nozzle.NozzleId && s.InvalidSale == true);
-                    if (!(vDisp.Controller is Common.IPendingDeliveryRecovery))
-                        unresolved = unresolved.Where(s => s.TransactionTimeStamp.Date == DateTime.Today);
-                    var reviewSales = unresolved.Select(s => new { s.SalesTransactionId, s.TotalizerEnd }).ToArray();
-                    foreach (var review in reviewSales)
-                    {
-                        bool missing = review.TotalizerEnd < 0;
-                        if (missing && vDisp.Controller is Common.IDeliveryAuthorization)
-                        {
-                            var store = new PendingDeliveryStore(dispenser.CommunicationControllerId, Properties.Settings.Default.DBConnection);
-                            missing = !store.RestoreMissingReviewMeter(review.SalesTransactionId, vDisp.ChannelId, vDisp.AddressId, nozzle.OrderId);
-                        }
-                        vDisp.RegisterReviewSale(review.SalesTransactionId, missing);
-                    }
                 }
                 VirtualDispenser vDispenser = dispensers.Where(d => d.DispenserId == dispenser.DispenserId).FirstOrDefault();
                 if (vDispenser == null)
                     continue;
+                foreach (var registeredNozzle in vDispenser.Nozzles)
+                    RefreshLatestReview(registeredNozzle, dispenser.CommunicationControllerId, true);
                 List<VirtualFleetDispenser> list = new List<VirtualFleetDispenser>();
                 foreach (Data.FleetManagerDispenser fd in dispenser.FleetManagerDispensers)
                 {
@@ -1465,6 +1456,23 @@ namespace ASFuelControl.Windows.Threads
         /// <param name="e"></param>
         void controllerThread_QueryTotalsUpdate(object sender, FuelPump.QueryTotalsUpdateArgs e)
         {
+            if (e.IsStartupReading)
+            {
+                // The long-lived context may still contain the value from a failed save.
+                // Verify or commit the startup reading in a fresh context before enabling alarms.
+                using (var startupDatabase = new Data.DatabaseModel(Properties.Settings.Default.DBConnection))
+                {
+                    var current = startupDatabase.Nozzles.Single(n => n.NozzleId == e.NozzleId);
+                    if (current.TotalCounter != e.TotalVolumeCounter)
+                    {
+                        current.TotalCounter = e.TotalVolumeCounter;
+                        startupDatabase.SaveChanges();
+                    }
+                }
+                var cached = this.database.Nozzles.Single(n => n.NozzleId == e.NozzleId);
+                this.database.Refresh(Telerik.OpenAccess.RefreshMode.OverwriteChangesFromStore, cached);
+                return;
+            }
             Data.Nozzle nozzle = this.database.Nozzles.Where(t => t.NozzleId == e.NozzleId).FirstOrDefault();
             if (nozzle == null)
                 return;
@@ -1488,12 +1496,13 @@ namespace ASFuelControl.Windows.Threads
                 if(dispenser == null)
                     return;
                 dispenser.PhysicalState = (int)e.Values.Status;
-                List<Data.Nozzle> nozzles = dispenser.OrderedNozzles.ToList();
-                for(int i = 0; i < nozzles.Count; i++)
+                if (e.ReportedMeters != null)
                 {
-                    if (e.Values.TotalVolumes != null && e.Values.TotalVolumes[i] > 0)
+                    foreach (var nozzle in dispenser.Nozzles)
                     {
-                        nozzles[i].TotalCounter = e.Values.TotalVolumes[i];
+                        decimal meter;
+                        if (e.ReportedMeters.TryGetValue(nozzle.NozzleId, out meter))
+                            nozzle.TotalCounter = meter;
                     }
                 }
 
@@ -1639,6 +1648,7 @@ namespace ASFuelControl.Windows.Threads
                 this.memoryFailuresRecorded.TryRemove(e.Operation.OperationId, out ignored);
             }
         }
+
 
         private void VerifyTankFillingSaved(Guid tankFillingId, Guid operationId)
         {
@@ -1980,9 +1990,12 @@ namespace ASFuelControl.Windows.Threads
             Data.Nozzle nozzle = null;
             bool persistenceVerified = false;
             bool myDieselIssuanceHeld = false;
+            VirtualNozzle reviewingNozzle = null;
+            DispenserSaleGuard guard = null;
             NozzleSalePersistenceCoordinator.Begin(sale.NozzleId);
             try
             {
+                guard = new DispenserSaleGuard(Properties.Settings.Default.DBConnection, sale.NozzleId);
                 this.database.SaveChanges();
                 
                 nozzle = this.database.Nozzles.Where(n => n.NozzleId == sale.NozzleId).FirstOrDefault();
@@ -1994,45 +2007,51 @@ namespace ASFuelControl.Windows.Threads
                     return;
                 }
                 VirtualDevices.VirtualNozzle vnz = this.controllerThread.GetNozzle(nozzle.NozzleId);
+                if (sale.InvalidSale)
+                {
+                    reviewingNozzle = vnz;
+                    reviewingNozzle.SavingInvalidSale = true;
+                }
                 nozzle.TotalCounter = vnz.TotalVolumeCounter;
                 this.database.SaveChanges();
-                var matchingSales = this.database.SalesTransactions.Where(s =>
-                    s.NozzleId == sale.NozzleId &&
-                    s.TotalizerStart == sale.TotalizerStart &&
-                    s.TotalizerEnd == sale.TotalizerEnd);
-                Data.SalesTransaction existingSale;
+                Data.SalesTransaction existingSale = null;
                 if (sale.DeliveryId.HasValue)
                 {
                     Guid deliveryId = sale.DeliveryId.Value;
                     existingSale = this.database.SalesTransactions.FirstOrDefault(s => s.SalesTransactionId == deliveryId);
+                    if (existingSale != null && (existingSale.NozzleId != sale.NozzleId || existingSale.TotalizerEnd != sale.TotalizerEnd))
+                        throw new InvalidOperationException("The saved delivery has a different nozzle or closing meter.");
                 }
-                else
+                if (existingSale == null)
                 {
-                    existingSale = sale.InvalidSale
-                    ? matchingSales.Where(s => s.InvalidSale == true)
-                        .OrderByDescending(s => s.TransactionTimeStamp)
-                        .FirstOrDefault()
-                    : matchingSales.Where(s => s.InvalidSale == null || s.InvalidSale == false)
-                        .OrderByDescending(s => s.TransactionTimeStamp)
-                        .FirstOrDefault();
-
+                    Guid? matched = guard.FindMeterMatch(sale.TotalizerStart, sale.TotalizerEnd, null, sale.IsManualRecovery);
+                    if (matched.HasValue)
+                    {
+                        Guid savedId = matched.Value;
+                        existingSale = this.database.SalesTransactions.Single(s => s.SalesTransactionId == savedId);
+                    }
                 }
 
                 if (existingSale != null)
                 {
                     Data.InvoiceLine existingLine = existingSale.InvoiceLines.FirstOrDefault();
-                    if (!sale.InvalidSale && existingLine == null)
+                    if (existingSale.InvalidSale != true && existingLine == null)
                         throw new InvalidOperationException(string.Format(
                             "SalesTransaction {0} exists without an invoice line.",
                             existingSale.SalesTransactionId));
 
-                    if (existingLine != null)
+                    bool sameDelivery = sale.DeliveryId == existingSale.SalesTransactionId;
+                    if (sameDelivery && existingLine != null)
                         e.InvoiceLineId = existingLine.InvoiceLineId;
-                    if (existingSale.InvalidSale == true)
-                        vnz.ParentDispenser.RegisterReviewSale(existingSale.SalesTransactionId, existingSale.TotalizerEnd < 0);
+                    if (existingSale.InvalidSale == true || vnz.ParentDispenser.HasNozzleReview(vnz.NozzleNumber))
+                        RefreshLatestReview(vnz, nozzle.Dispenser.CommunicationControllerId, false);
+                    if (sale.DeliveryId.HasValue && !sameDelivery)
+                        guard.AcknowledgeDuplicate(sale.DeliveryId.Value, existingSale.SalesTransactionId, sale.TotalizerEnd);
                     persistenceVerified = true;
+                    sale.ExistingSaleAcknowledged = true;
                     sale.SaleProcessed = true;
-                    this.ApplyLiterCheckPersistence(sale, e.InvoiceLineId);
+                    if (sameDelivery)
+                        this.ApplyLiterCheckPersistence(sale, e.InvoiceLineId);
                     Logger.Instance.LogToFile(
                         "controllerThread_SaleAvaliable",
                         string.Format(
@@ -2043,6 +2062,18 @@ namespace ASFuelControl.Windows.Threads
                             sale.TotalizerEnd,
                             existingSale.SalesTransactionId));
                     return;
+                }
+
+                // A manual alarm can be older than a pending delivery. Give the
+                // journal priority and recheck the committed interval on retry.
+                if (sale.IsManualRecovery)
+                {
+                    var dispenser = vnz.ParentDispenser;
+                    var ordered = dispenser.Nozzles;
+                    int position = Array.IndexOf(ordered, vnz) + 1;
+                    var journal = new PendingDeliveryStore(nozzle.Dispenser.CommunicationControllerId, Properties.Settings.Default.DBConnection);
+                    if (position == 0 || journal.HasUnsettledMeter(dispenser.ChannelId, dispenser.AddressId, position, sale.TotalizerStart, sale.TotalizerEnd))
+                        throw new InvalidOperationException("The automatic delivery is still being recovered for this nozzle.");
                 }
 
                 if (sale.InvalidSale)
@@ -2065,8 +2096,8 @@ namespace ASFuelControl.Windows.Threads
                             saleTransId));
                     }
 
+                    RefreshLatestReview(nz, nozzle.Dispenser.CommunicationControllerId, false);
                     persistenceVerified = true;
-                    nz.ParentDispenser.RegisterReviewSale(saleTransId, !sale.HasClosingMeter);
                     sale.SaleProcessed = true;
                     return;
                 }
@@ -2172,6 +2203,8 @@ namespace ASFuelControl.Windows.Threads
                         salesTransactionId));
                 }
 
+                if (vnz.ParentDispenser.HasNozzleReview(vnz.NozzleNumber))
+                    RefreshLatestReview(vnz, nozzle.Dispenser.CommunicationControllerId, false);
                 persistenceVerified = true;
                 e.InvoiceLineId = invoiceLine.InvoiceLineId;
                 sale.SaleProcessed = true;
@@ -2203,6 +2236,10 @@ namespace ASFuelControl.Windows.Threads
             }
             finally
             {
+                if (guard != null)
+                    guard.Dispose();
+                if (reviewingNozzle != null)
+                    reviewingNozzle.SavingInvalidSale = false;
                 NozzleSalePersistenceCoordinator.End(
                     sale.NozzleId,
                     persistenceVerified);
@@ -2243,6 +2280,28 @@ namespace ASFuelControl.Windows.Threads
             ///////////////////////////
             //here updates the tanks.//
             ///////////////////////////
+        }
+
+        private static void RefreshLatestReview(VirtualNozzle nozzle, Guid controllerId, bool restoreMeter)
+        {
+            var dispenser = nozzle.ParentDispenser;
+            var store = new PendingDeliveryStore(controllerId, Properties.Settings.Default.DBConnection);
+            var review = store.LoadLatestReview(nozzle.NozzleId);
+            if (review == null)
+            {
+                dispenser.ClearNozzleReview(nozzle.NozzleNumber);
+                return;
+            }
+
+            bool missing = review.ClosingMeter < 0;
+            if (missing && restoreMeter && dispenser.Controller is Common.IDeliveryAuthorization)
+            {
+                var ordered = dispenser.Nozzles;
+                int position = Array.IndexOf(ordered, nozzle) + 1;
+                if (position > 0)
+                    missing = !store.RestoreMissingReviewMeter(review.SalesTransactionId, dispenser.ChannelId, dispenser.AddressId, position);
+            }
+            dispenser.RegisterReviewSale(review.SalesTransactionId, nozzle.NozzleNumber, missing);
         }
 
         private bool IsSalePersisted(

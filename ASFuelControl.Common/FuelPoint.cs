@@ -36,6 +36,15 @@ namespace ASFuelControl.Common
         public Sales.PendingDeliverySession PendingDelivery { get; internal set; }
         internal bool ProtocolTracksOpening { get; set; }
         internal Func<bool> MissingSavedMeter { get; set; }
+        internal Func<int, bool> NozzleReviewCheck { get; set; }
+        internal bool AuthorizationBlockedByReview()
+        {
+            if (MissingSavedMeter != null && MissingSavedMeter())
+                return true;
+            int number = ActiveNozzleIndex + 1;
+            return NozzleReviewCheck != null && NozzleReviewCheck(number);
+        }
+
         private bool queryAuthorize;
         public bool QueryAuthorize
         {
@@ -51,7 +60,7 @@ namespace ASFuelControl.Common
 
         internal bool TryRequestAuthorization()
         {
-            bool missing = MissingSavedMeter != null && MissingSavedMeter();
+            bool missing = AuthorizationBlockedByReview();
             bool authorized = !missing && (PendingDelivery == null || PendingDelivery.PrepareAuthorization(ActiveNozzle));
             queryAuthorize = authorized;
             return authorized;

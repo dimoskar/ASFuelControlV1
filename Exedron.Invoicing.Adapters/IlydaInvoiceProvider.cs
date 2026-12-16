@@ -41,7 +41,7 @@ namespace Exedron.Invoicing.Adapters
                     return Error("Ilyda: Η πληρωμή POS πρέπει να ολοκληρωθεί μέσω GBridge πριν από τη διαβίβαση.");
                 var pendingSignature = options.PosStore?.Load(invoiceId);
                 if (payment == null && pendingSignature != null &&
-                    pendingSignature.State != "Cancelled" && pendingSignature.State != "Rejected")
+                    pendingSignature.State != "Cancelled" && pendingSignature.State != "Rejected" && pendingSignature.State != ProviderPaymentAttemptStates.Superseded)
                     return Error("Ilyda: Υπάρχει προηγούμενη υπογραφή POS. Ελέγξτε την πληρωμή και ακυρώστε τη μη χρησιμοποιημένη υπογραφή πριν αλλάξετε τρόπο πληρωμής.");
                 var payload = IlydaInvoiceMapper.Build(invoice, options.XmlSerializer.SerializeForProvider());
                 if (payment != null) ApplyPosPayment(payload, invoice, invoiceId, payment);

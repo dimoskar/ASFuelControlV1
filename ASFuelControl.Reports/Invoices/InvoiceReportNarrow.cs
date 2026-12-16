@@ -81,7 +81,11 @@ namespace ASFuelControl.Reports.Invoices
             this.textBox15.Value = inv.VatAmount.HasValue ? inv.VatAmount.Value.ToString("N2") : (0).ToString("N2");
             this.textBox6.Value = inv.TotalAmount.HasValue ? inv.TotalAmount.Value.ToString("N2") : (0).ToString("N2");
             if (inv.InvoiceLines != null && inv.InvoiceLines.Count > 0)
-                this.textBoxVATPercentage.Value = inv.InvoiceLines[0].VatPercentage.ToString("N1");
+            {
+                decimal vatPercentage = inv.InvoiceLines[0].VatPercentage;
+                string invariantPercentage = vatPercentage.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                this.textBoxVATPercentage.Value = "=" + invariantPercentage;
+            }
 
             int pageHeight = Data.Implementation.OptionHandler.Instance.GetIntOption("ThermalPrintHeight", 150);
 

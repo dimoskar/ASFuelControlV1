@@ -46,6 +46,8 @@ namespace ASFuelControl.Data.Implementation
             public Guid InvoiceLineId { get; set; }
 
             public Guid InvoiceId { get; set; }
+
+            public decimal Amount { get; set; }
         }
 
         public static ShiftSalesTotals Calculate(DatabaseModel database, Shift shift)
@@ -71,28 +73,22 @@ namespace ASFuelControl.Data.Implementation
                 .Select(line => new InvoiceLineLink
                 {
                     InvoiceLineId = line.InvoiceLineId,
-                    InvoiceId = line.InvoiceId
+                    InvoiceId = line.InvoiceId,
+                    Amount = line.TotalPrice
                 })
                 .ToArray();
 
-            HashSet<Guid> relatedLineIds = new HashSet<Guid>();
-            HashSet<Guid> relatedInvoiceIds = new HashSet<Guid>();
-            Queue<Guid> pendingLineIds = new Queue<Guid>();
-            Queue<Guid> pendingInvoiceIds = new Queue<Guid>();
-
-            foreach (InvoiceLineLink rootLine in rootLines)
+            var ownedLines = new HashSet<Guid>();
+            var pendingLines = new Queue<Guid>();
+            var invoiceAmounts = new Dictionary<Guid, decimal>();
+            foreach (InvoiceLineLink line in rootLines)
             {
-                AddLine(rootLine, relatedLineIds, relatedInvoiceIds, pendingLineIds, pendingInvoiceIds);
+                AddOwnedLine(line, ownedLines, pendingLines, invoiceAmounts);
             }
 
-            ExpandRelations(
-                database,
-                relatedLineIds,
-                relatedInvoiceIds,
-                pendingLineIds,
-                pendingInvoiceIds);
-
-            Invoice[] invoices = LoadInvoices(database, relatedInvoiceIds);
+            AddTransformedLines(database, ownedLines, pendingLines, invoiceAmounts);
+            Guid[] ownedInvoiceIds = invoiceAmounts.Keys.ToArray();
+            Invoice[] invoices = LoadInvoices(database, ownedInvoiceIds);
             Dictionary<PaymentTypeEnum, decimal> amounts = CreateEmptyAmounts();
 
             foreach (Invoice invoice in invoices)
@@ -104,7 +100,8 @@ namespace ASFuelControl.Data.Implementation
                 }
 
                 PaymentTypeEnum paymentType = NormalizePaymentType(invoice.PaymentType);
-                decimal signedAmount = GetSignedAmount(invoice);
+                decimal lineAmount = invoiceAmounts[invoice.InvoiceId];
+                decimal signedAmount = GetSignedAmount(invoice, lineAmount);
                 amounts[paymentType] = amounts[paymentType] + signedAmount;
             }
 
@@ -114,94 +111,50 @@ namespace ASFuelControl.Data.Implementation
             return new ShiftSalesTotals(paymentTotals, grandTotal, invoiceIds);
         }
 
-        private static void ExpandRelations(
-            DatabaseModel database,
-            HashSet<Guid> relatedLineIds,
-            HashSet<Guid> relatedInvoiceIds,
-            Queue<Guid> pendingLineIds,
-            Queue<Guid> pendingInvoiceIds)
+        // A transformed line can lose its sale ID. Only an explicit line-to-line
+        // link proves ownership; a shared invoice header can cover several shifts.
+        private static void AddTransformedLines(DatabaseModel database, HashSet<Guid> ownedLines, Queue<Guid> pendingLines, Dictionary<Guid, decimal> invoiceAmounts)
         {
-            while (pendingLineIds.Count > 0 || pendingInvoiceIds.Count > 0)
+            int dependency = (int)InvoiceRelationTypeEnum.ProcessingDependency;
+            while (pendingLines.Count > 0)
             {
-                Guid[] lineBatch = DequeueBatch(pendingLineIds);
-                if (lineBatch.Length > 0)
+                Guid[] parentBatch = DequeueBatch(pendingLines);
+                Guid[] candidates = database.InvoiceLineRelations.Where(r => parentBatch.Contains(r.ParentLineId) && r.InvoiceRelation.RelationType != dependency).Select(r => r.ChildRelationId).Distinct().ToArray();
+                for (int index = 0; index < candidates.Length; index += QueryBatchSize)
                 {
-                    Guid[] childLineIds = database.InvoiceLineRelations
-                        .Where(relation => lineBatch.Contains(relation.ParentLineId))
-                        .Select(relation => relation.ChildRelationId)
-                        .ToArray();
-                    InvoiceLineLink[] childLines = LoadInvoiceLines(database, childLineIds, true);
-
-                    foreach (InvoiceLineLink childLine in childLines)
+                    Guid[] childBatch = candidates.Skip(index).Take(QueryBatchSize).ToArray();
+                    var links = database.InvoiceLineRelations.Where(r => childBatch.Contains(r.ChildRelationId) && r.InvoiceRelation.RelationType != dependency).Select(r => new { r.ChildRelationId, r.ParentLineId }).ToArray();
+                    var parentsByChild = links.ToLookup(r => r.ChildRelationId, r => r.ParentLineId);
+                    var derived = database.InvoiceLines.Where(line => childBatch.Contains(line.InvoiceLineId) && line.SaleTransactionId == null).Select(line => new InvoiceLineLink { InvoiceLineId = line.InvoiceLineId, InvoiceId = line.InvoiceId, Amount = line.TotalPrice }).ToArray();
+                    foreach (InvoiceLineLink line in derived)
                     {
-                        AddLine(childLine, relatedLineIds, relatedInvoiceIds, pendingLineIds, pendingInvoiceIds);
+                        // Never assign a merged line in full to two different shifts.
+                        var parents = parentsByChild[line.InvoiceLineId];
+                        if (parents.Any() && parents.All(ownedLines.Contains))
+                        {
+                            AddOwnedLine(line, ownedLines, pendingLines, invoiceAmounts);
+                        }
                     }
-                }
-
-                Guid[] invoiceBatch = DequeueBatch(pendingInvoiceIds);
-                if (invoiceBatch.Length == 0)
-                {
-                    continue;
-                }
-
-                int processingDependencyType =
-                    (int)InvoiceRelationTypeEnum.ProcessingDependency;
-                Guid[] childInvoiceIds = database.InvoiceRelations
-                    .Where(relation =>
-                        invoiceBatch.Contains(relation.ParentInvoiceId) &&
-                        relation.RelationType != processingDependencyType)
-                    .Select(relation => relation.ChildInvoiceId)
-                    .ToArray();
-
-                foreach (Guid childInvoiceId in childInvoiceIds)
-                {
-                    if (relatedInvoiceIds.Add(childInvoiceId))
-                    {
-                        pendingInvoiceIds.Enqueue(childInvoiceId);
-                    }
-                }
-
-                InvoiceLineLink[] invoiceLines = LoadInvoiceLines(database, childInvoiceIds, false);
-                foreach (InvoiceLineLink invoiceLine in invoiceLines)
-                {
-                    AddLine(invoiceLine, relatedLineIds, relatedInvoiceIds, pendingLineIds, pendingInvoiceIds);
                 }
             }
         }
 
-        private static InvoiceLineLink[] LoadInvoiceLines(DatabaseModel database, Guid[] ids, bool byLineId)
+        private static void AddOwnedLine(InvoiceLineLink line, HashSet<Guid> ownedLines, Queue<Guid> pendingLines, Dictionary<Guid, decimal> invoiceAmounts)
         {
-            if (ids.Length == 0)
+            if (!ownedLines.Add(line.InvoiceLineId))
             {
-                return new InvoiceLineLink[0];
+                return;
             }
 
-            if (byLineId)
-            {
-                return database.InvoiceLines
-                    .Where(line => ids.Contains(line.InvoiceLineId))
-                    .Select(line => new InvoiceLineLink
-                    {
-                        InvoiceLineId = line.InvoiceLineId,
-                        InvoiceId = line.InvoiceId
-                    })
-                    .ToArray();
-            }
-
-            return database.InvoiceLines
-                .Where(line => ids.Contains(line.InvoiceId))
-                .Select(line => new InvoiceLineLink
-                {
-                    InvoiceLineId = line.InvoiceLineId,
-                    InvoiceId = line.InvoiceId
-                })
-                .ToArray();
+            pendingLines.Enqueue(line.InvoiceLineId);
+            decimal subtotal;
+            invoiceAmounts.TryGetValue(line.InvoiceId, out subtotal);
+            invoiceAmounts[line.InvoiceId] = subtotal + line.Amount;
         }
 
-        private static Invoice[] LoadInvoices(DatabaseModel database, HashSet<Guid> invoiceIds)
+        private static Invoice[] LoadInvoices(DatabaseModel database, Guid[] allInvoiceIds)
         {
             List<Invoice> invoices = new List<Invoice>();
-            Guid[] allInvoiceIds = invoiceIds.ToArray();
 
             for (int index = 0; index < allInvoiceIds.Length; index = index + QueryBatchSize)
             {
@@ -215,23 +168,6 @@ namespace ASFuelControl.Data.Implementation
             return invoices.ToArray();
         }
 
-        private static void AddLine(
-            InvoiceLineLink line,
-            HashSet<Guid> relatedLineIds,
-            HashSet<Guid> relatedInvoiceIds,
-            Queue<Guid> pendingLineIds,
-            Queue<Guid> pendingInvoiceIds)
-        {
-            if (relatedLineIds.Add(line.InvoiceLineId))
-            {
-                pendingLineIds.Enqueue(line.InvoiceLineId);
-            }
-
-            if (relatedInvoiceIds.Add(line.InvoiceId))
-            {
-                pendingInvoiceIds.Enqueue(line.InvoiceId);
-            }
-        }
 
         private static Guid[] DequeueBatch(Queue<Guid> pendingIds)
         {
@@ -277,9 +213,8 @@ namespace ASFuelControl.Data.Implementation
             return (PaymentTypeEnum)paymentType.Value;
         }
 
-        private static decimal GetSignedAmount(Invoice invoice)
+        private static decimal GetSignedAmount(Invoice invoice, decimal amount)
         {
-            decimal amount = invoice.TotalAmount.GetValueOrDefault();
             InvoiceType invoiceType = invoice.InvoiceType;
             bool isCancelation = invoiceType.IsCancelation == true;
             bool isNegative = invoiceType.TransactionSign.HasValue &&

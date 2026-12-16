@@ -1,8 +1,10 @@
 using System;
 using System.Collections;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using ASFuelControl.Data;
 using ASFuelControl.Windows.Threads;
 
@@ -162,11 +164,23 @@ internal static class Program
 
     private static void RenderCredit(Invoice invoice, CreditInvoiceThermalRow[] rows)
     {
+        CultureInfo greek = CultureInfo.GetCultureInfo("el-GR");
+        Thread.CurrentThread.CurrentCulture = greek;
+        const string longFuelName = "DIESEL D- PREMIUM WINTER BLEND ULTRA LOW SULFUR";
+        rows[0].Name = longFuelName;
+        rows[0].Volume = 9999.99m;
+        rows[0].UnitPrice = 9.999m;
+        rows[0].NettoAmount = 9999.99m;
+        rows[0].VATPercentage = 99.99m;
+
         using (var report = new ASFuelControl.Reports.Invoices.InvoiceReportNarrow())
         {
             report.ApplyThermalPrintSafety();
             report.SetFont("Tahoma", 9f);
             report.ApplyThermalTypography("Tahoma", 9f);
+            var pageWidth = Telerik.Reporting.Drawing.Unit.Mm(80D);
+            var pageHeight = Telerik.Reporting.Drawing.Unit.Mm(280D);
+            report.PageSettings.PaperSize = new Telerik.Reporting.Drawing.SizeU(pageWidth, pageHeight);
             report.DataSource = rows;
             string number = invoice.Number.ToString();
             string salePoint = CreditInvoiceThermalData.SalePointText(rows);
@@ -185,16 +199,18 @@ internal static class Program
             var processor = new Telerik.Reporting.Processing.ReportProcessor();
             var csv = processor.RenderReport("CSV", source, null);
             string csvText = Encoding.UTF8.GetString(csv.DocumentBytes);
-            bool containsLine = csvText.Contains("DIESEL");
-            Check(!csv.HasErrors && containsLine, "real Telerik report renders a credit line without SaleTransactionId");
-            var settings = new Hashtable { { "OutputFormat", "TIFF" } };
+            bool containsLine = csvText.Contains(longFuelName);
+            Check(!csv.HasErrors && containsLine, "real Telerik report receives the full fuel name on a credit line without SaleTransactionId");
+            var settings = new Hashtable { { "OutputFormat", "TIFF" }, { "DpiX", 203 }, { "DpiY", 203 } };
             var image = processor.RenderReport("IMAGE", source, settings);
             Check(!image.HasErrors && image.DocumentBytes.Length > 0, "thermal credit renders as an image");
             string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "credit-preview.png");
             using (var stream = new MemoryStream(image.DocumentBytes))
             using (var preview = System.Drawing.Image.FromStream(stream))
             {
+                int imagePages = preview.GetFrameCount(System.Drawing.Imaging.FrameDimension.Page);
                 preview.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                Check(imagePages == 1, "long fuel description and maximum numeric values must fit on one 80 mm receipt page, got " + imagePages);
             }
         }
     }

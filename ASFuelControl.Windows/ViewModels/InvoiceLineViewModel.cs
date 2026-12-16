@@ -17,6 +17,7 @@ namespace ASFuelControl.Windows.ViewModels
         private Guid sourceNozzleId;
         private Guid sourceDispenserId;
         private bool sourceSalePointLocked;
+        internal bool LoadedWithoutSaleLink { get; private set; }
 
         public SalesTransactionViewModel SalesTransactionView { set; get; }
 
@@ -646,6 +647,7 @@ namespace ASFuelControl.Windows.ViewModels
         {
             base.Load(db, entity);
             this.SetSourceNozzleContext(entity);
+            LoadedWithoutSaleLink = !entity.SaleTransactionId.HasValue && entity.InvoiceLineRelations_ChildRelationId.Count == 0;
             
             if (this.ParentInvoice == null)
                 return;

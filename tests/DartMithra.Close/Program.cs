@@ -30,6 +30,20 @@ namespace ASFuelControl.DartMithra
             AnalyzeDart(frame, pump);
         }
 
+        internal bool CheckWireFrame(byte[] wire, int address)
+        {
+            receiveBuffer.AddRange(wire);
+            byte[] frame;
+            string error;
+            if (!TryExtractBufferedFrame(out frame) || !HasValidDataFrameCrc(frame, out error))
+                return false;
+            var frames = GetCompleteDataFrames(frame, address);
+            if (frames.Count != 1)
+                return false;
+            var encoded = EscapeDataFrame(frames[0]);
+            return encoded.SequenceEqual(wire);
+        }
+
         internal void InitializeForReplay(FuelPoint pump)
         {
             BeginInitialization(pump, "test");
@@ -74,6 +88,7 @@ namespace ASFuelControl.DartMithra
     internal sealed class ReplayProtocol : DartMithraProtocol
     {
         public int Meter;
+        public int? SecondNozzleMeter;
         public int Volume;
         public int Amount;
         public bool DisplayAvailable;
@@ -139,7 +154,8 @@ namespace ASFuelControl.DartMithra
                 byte[] totalRequest = Commands.RequestVolumeTotalizer(1, nozzle.Index);
                 if (!MeterAvailable || !command.SequenceEqual(totalRequest))
                     continue;
-                byte[] meter = Bcd(Meter, 5);
+                int reading = nozzle.Index == 2 ? SecondNozzleMeter.GetValueOrDefault(Meter) : Meter;
+                byte[] meter = Bcd(reading, 5);
                 byte[] record = new byte[] { (byte)nozzle.Index }.Concat(meter).ToArray();
                 return Frame(0x65, record);
             }
@@ -217,6 +233,28 @@ namespace ASFuelControl.DartMithra
             }
         }
 
+        private static void ExerciseLatestSaleReview()
+        {
+            Guid nozzle = Guid.NewGuid();
+            Guid otherNozzle = Guid.NewGuid();
+            Guid oldSale = Guid.NewGuid();
+            Guid currentSale = Guid.NewGuid();
+            Guid otherSale = Guid.NewGuid();
+            var store = new PendingDeliveryStore(Guid.Empty, testConnection);
+
+            CommitSale(oldSale, true, 11000, nozzle);
+            Execute(testConnection, "UPDATE dbo.SalesTransaction SET TransactionTimeStamp='20201220' WHERE SalesTransactionId='" + oldSale + "'");
+            CommitSale(otherSale, false, 12000, otherNozzle);
+            var review = store.LoadLatestReview(nozzle);
+            Require(review != null && review.SalesTransactionId == oldSale, "Another nozzle displaced the latest sale");
+            CommitSale(currentSale, true, 13000, nozzle);
+            review = store.LoadLatestReview(nozzle);
+            Require(review != null && review.SalesTransactionId == currentSale, "The latest invalid sale did not supersede the older one");
+            Execute(testConnection, "UPDATE dbo.SalesTransaction SET InvalidSale=0 WHERE SalesTransactionId='" + currentSale + "'");
+            review = store.LoadLatestReview(nozzle);
+            Require(review == null, "A valid latest sale revived an older invalid sale without an invoice");
+        }
+
         private static void CheckConfirmationTimeout(Guid id)
         {
             using (var connection = new SqlConnection(testConnection))
@@ -265,25 +303,41 @@ namespace ASFuelControl.DartMithra
         {
             Guid id = Guid.NewGuid();
             var journal = new PendingDeliveryStore(id, testConnection);
-            driver = new ReplayProtocol { PollStatus = 0, Meter = 12300 };
+            driver = new ReplayProtocol { PollStatus = 0, Meter = 12300, SecondNozzleMeter = 4684656 };
             controller = new Controller { Controller = driver };
             controller.ConfigureDeliveryJournal(journal);
             controller.AddFuelPoint(1, 1, 2);
             pump = driver.FuelPoints[0];
             var row = new PendingDelivery { Id = Guid.NewGuid(), Nozzle = 1, Opening = 11300, UnitPrice = 2 };
             journal.Open(pump, row);
+            bool defer = journal.HasUnsettledMeter(1, 1, 1, 11300, 12300);
+            Require(defer, "Compared an open delivery to the preceding sale");
             journal.SaveClose(row, 10, 20, 12300, false);
+            defer = journal.HasUnsettledMeter(1, 1, 1, 11300, 12300);
+            Require(defer, "Compared an unsaved closing meter to the preceding sale");
+            defer = journal.HasUnsettledMeter(1, 1, 2, 11300, 12300);
+            Require(!defer, "An unrelated nozzle's delivery suppressed a mismatch");
+            defer = journal.HasUnsettledMeter(1, 1, 1, 11300, 99999);
+            Require(!defer, "An unexplained meter reading was suppressed");
             driver.InitializeForReplay(pump);
             driver.WaitForRestore(pump);
             driver.Tick(pump);
             driver.Tick(pump);
+            driver.Tick(pump);
+            driver.Tick(pump);
             decimal meter = controller.GetNozzleTotalizer(1, 1, 2);
-            Require(meter == 12300 && pump.Status == FuelPointStatusEnum.Idle, "A saved delivery blocked the physical pump after restart");
+            decimal firstNozzleMeter = controller.GetNozzleTotalizer(1, 1, 1);
+            Require(meter == 4684656 && firstNozzleMeter == 12300 && pump.Status == FuelPointStatusEnum.Idle, "Restart mixed nozzle totals, changed their scale, or kept the pump blocked");
+            decimal polledMeter = controller.GetNozzleTotalVolume(1, 1, 1);
+            Require(polledMeter == firstNozzleMeter, "Polling replaced the first nozzle's initialized meter with zero");
             driver.PollStatus = null;
             driver.ExpireCommunication(pump);
             Require(pump.Status == FuelPointStatusEnum.Offline, "Communication loss was masked by delivery recovery");
             var retained = journal.Load(pump).Single();
             Require(retained.Id == row.Id && retained.EndTotal == 12300, "Communication loss changed the pending sale");
+            CommitSale(row.Id, true, 12300);
+            defer = journal.HasUnsettledMeter(1, 1, 1, 11300, 12300);
+            Require(!defer, "A saved sale still deferred the alarm check");
         }
 
         private static void ExerciseLostClosingResponse()
@@ -330,9 +384,16 @@ namespace ASFuelControl.DartMithra
             {
                 driver.Tick(pump);
                 bool loading = slowStore.Started.Wait(2000);
+                decimal unconfirmed = controller.GetNozzleTotalizer(1, 1, 1);
+                Require(unconfirmed < 0 && !pump.Initialized, "A single startup sample was published");
+                driver.Meter = 12400;
+                driver.Tick(pump);
+                Require(!pump.Initialized, "Conflicting startup samples initialized the meter");
+                driver.Tick(pump);
                 Require(loading && pump.Initialized && pump.Status == FuelPointStatusEnum.Idle, "Idle dispenser could not initialize while the journal was blocked");
                 decimal counter = controller.GetNozzleTotalizer(1, 1, 1);
-                Require(counter == 12300, "Initialization did not publish the real meter");
+                Require(counter == 12400, "Initialization did not publish the confirmed meter");
+                ExerciseStartupAlarm(counter);
                 driver.PollStatus = 7;
                 driver.Tick(pump);
                 Require(pump.Status == FuelPointStatusEnum.Close && driver.Authorizations == 0, "Closed dispenser or authorization changed during recovery");
@@ -347,6 +408,33 @@ namespace ASFuelControl.DartMithra
                 slowStore.Resume.Set();
             }
             driver.WaitForRestore(pump);
+        }
+
+        private static void ExerciseStartupAlarm(decimal confirmed)
+        {
+            Guid nozzle = Guid.NewGuid();
+            decimal databaseMeter = 4735554;
+            bool failWrite = true;
+            void SaveMeter()
+            {
+                if (failWrite)
+                    throw new TimeoutException();
+                databaseMeter = confirmed;
+            }
+            Windows.Threads.NozzleSalePersistenceCoordinator.SetStartupMeterPending(nozzle, true);
+            try
+            {
+                Windows.Threads.NozzleSalePersistenceCoordinator.PublishMeter(nozzle, confirmed, confirmed, true, SaveMeter);
+            }
+            catch (TimeoutException)
+            {
+                failWrite = false;
+            }
+            bool deferred = Windows.Threads.NozzleSalePersistenceCoordinator.ShouldDefer(nozzle);
+            Require(deferred && !failWrite && databaseMeter != confirmed, "A failed first save allowed the alarm to use the stale database reading");
+            Windows.Threads.NozzleSalePersistenceCoordinator.PublishMeter(nozzle, confirmed, confirmed, true, SaveMeter);
+            deferred = Windows.Threads.NozzleSalePersistenceCoordinator.ShouldDefer(nozzle);
+            Require(!deferred && databaseMeter == confirmed, "An unchanged in-memory reading left the SQL meter stale or the alarm disabled");
         }
 
         private static void Report(int type, params byte[] data)
@@ -582,6 +670,181 @@ namespace ASFuelControl.DartMithra
                 "The polled nozzle return did not produce the metered sale");
         }
 
+        private static void ExerciseMithraLift()
+        {
+            Connect();
+            byte[] escaped = { 0x54, 0x33, 1, 1, 9, 3, 4, 0, 0x17, 0x39, 1, 0x23, 0x10, 0xFA, 3, 0xFA };
+            bool valid = driver.CheckWireFrame(escaped, 5);
+            Require(valid, "Captured DLE-escaped CRC failed validation");
+            byte[] escapedLow = { 0x55, 0x32, 1, 1, 5, 3, 4, 0, 0x17, 0x39, 2, 0x10, 0xFA, 0xC2, 3, 0xFA };
+            valid = driver.CheckWireFrame(escapedLow, 6);
+            Require(valid, "Escaped low CRC byte was not decoded");
+            byte[] mixed = { 0x56, 0x32, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0, 3, 4, 0, 0x16, 0x95, 0x12, 0x32, 0x10, 0xFA, 3, 0xFA };
+            valid = driver.CheckWireFrame(mixed, 7);
+            Require(valid, "Escaped mixed display/nozzle 2 frame failed");
+            byte[] mixedFirst = { 0x56, 0x36, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0, 3, 4, 0, 0x17, 0x39, 0x11, 0x1C, 0x10, 0xFA, 3, 0xFA };
+            valid = driver.CheckWireFrame(mixedFirst, 7);
+            Require(valid, "Escaped mixed display/nozzle 1 frame failed");
+            escaped[11] ^= 1;
+            valid = driver.CheckWireFrame(escaped, 5);
+            Require(!valid, "Corrupt escaped CRC accepted");
+
+            driver.Meter = 42000;
+            Report(1, 9);
+            Report(3, 0, 0, 0, 0x11);
+            driver.Tick(pump);
+            Require(pump.ActiveNozzle == null && driver.Authorizations == 0, "Standalone 09 started a sale");
+            byte[] lifted = { 0x50, 0x33, 1, 1, 9, 3, 4, 0, 0x17, 0x39, 0x11, 0, 0, 3, 0xFA };
+            driver.Receive(pump, lifted);
+            driver.Tick(pump);
+            var opening = store.Load(pump).Single();
+            Require(opening.Opening == 42000 && pump.Status == FuelPointStatusEnum.Nozzle && driver.Authorizations == 0,
+                "Paired Mithra lift missed the opening or bypassed the controller");
+            driver.Receive(pump, lifted);
+            bool authorized = controller.AuthorizeDispenser(1, 1);
+            driver.Tick(pump);
+            Require(authorized && driver.Authorizations == 1 && driver.Resets == 0, "09 lift was not authorized once");
+            Report(1, 2);
+            Report(3, 0, 0, 0, 1);
+            var state = controller.GetDeliveryAuthorizationState(1, 1);
+            Require(state == DeliveryAuthorizationState.Checking, "Normal close reported missing meter or allowed authorization");
+            for (int i = 0; i < 6; i++)
+                driver.Tick(pump);
+            var rows = store.Load(pump);
+            Require(rows.Length == 0, "An empty 09 lift left a pending sale");
+        }
+
+        private static SaleData FinishDisplay(int meter)
+        {
+            driver.Meter = meter;
+            driver.Volume = 1200;
+            driver.Amount = 2400;
+            driver.DisplayAvailable = true;
+            Report(1, 5);
+            Report(1, 6);
+            for (int i = 0; i < 6; i++)
+                driver.Tick(pump);
+            return Drain();
+        }
+
+        private static void ExerciseRepeatedDisplay()
+        {
+            Connect();
+            Lift(10000);
+            Report(1, 4);
+            var original = FinishDisplay(11200);
+            Require(original != null && !original.InvalidSale, "Original delivery missing");
+            CommitSale(original.SalesId, false);
+            CommitInvoiceLine(original.SalesId);
+            controller.RetryClose(1, 1);
+            Drain();
+            Report(1, 4);
+            Report(3, 0, 0, 0, 0x11);
+            var replay = FinishDisplay(11200);
+            Require(replay == null, "A stale Work/display produced another review sale");
+            Lift(10000);
+            Report(1, 4);
+            replay = FinishDisplay(11200);
+            var rows = store.Load(pump);
+            Require(replay == null && rows.Length == 0, "The same interval produced a second sale or blocked the next lift");
+            Lift(11200);
+            Report(1, 4);
+            var next = FinishDisplay(12400);
+            Require(next != null && next.SalesId != original.SalesId && !next.InvalidSale, "A new sale of the same volume was suppressed");
+            CommitSale(next.SalesId, false, 12400);
+            CommitInvoiceLine(next.SalesId);
+            controller.RetryClose(1, 1);
+            Drain();
+            Report(1, 4);
+            Report(3, 0, 0, 0, 0x11);
+            var unknown = FinishDisplay(13600);
+            Require(unknown != null && unknown.InvalidSale && unknown.TotalizerStart < 0 && unknown.TotalizerEnd == 13600,
+                "A genuine meter advance without an opening was lost or billed automatically");
+            CommitSale(unknown.SalesId, true, 13600);
+            controller.RetryClose(1, 1);
+            Drain();
+        }
+
+        private static void ExerciseSaleGuard()
+        {
+            Connect();
+            Guid nozzle = Guid.NewGuid();
+            Guid other = Guid.NewGuid();
+            Guid original = Guid.NewGuid();
+            Guid review = Guid.NewGuid();
+            CommitSale(original, false, 11200, nozzle);
+            CommitInvoiceLine(original);
+            var row = new PendingDelivery { Id = Guid.NewGuid(), Nozzle = 1, UnitPrice = 2 };
+            store.Open(pump, row);
+            store.SaveClose(row, 12, 24, 11200, true);
+            bool pending = store.HasUnsettledMeter(pump.Channel, pump.Address, 1, 9900, 11200);
+            Require(pending, "Manual recovery failed to detect a pending automatic close");
+            using (var guard = new DispenserSaleGuard(testConnection, nozzle))
+            {
+                var match = guard.FindMeterMatch(10000, 11200, null);
+                Require(match == original, "A second GUID bypassed the meter match");
+                match = guard.FindMeterMatch(9900, 11200, null, true);
+                Require(match == original, "A stale discrepancy could bill the same closing meter again");
+                match = guard.FindMeterMatch(-1, 11200, null);
+                Require(match == original, "Missing opening bypassed the previous close");
+                match = guard.FindMeterMatch(-1, 11200, review);
+                Require(match == original, "Operator could invoice a repeat");
+                match = guard.FindMeterMatch(11200, 12400, null);
+                Require(!match.HasValue, "A new meter interval was rejected");
+                guard.AcknowledgeDuplicate(row.Id, original, 11200);
+                guard.AcknowledgeDuplicate(row.Id, original, 11200);
+            }
+            var remaining = store.Load(pump);
+            Require(remaining.Length == 0, "Adoption left a blocking journal entry");
+            pending = store.HasUnsettledMeter(pump.Channel, pump.Address, 1, 9900, 11200);
+            Require(!pending, "Reconciliation left manual recovery blocked");
+            using (var guard = new DispenserSaleGuard(testConnection, other))
+            {
+                var match = guard.FindMeterMatch(10000, 11200, null);
+                Require(!match.HasValue, "Meter matches escaped nozzle scope");
+            }
+            CommitSale(review, true, 12000, nozzle);
+            using (var guard = new DispenserSaleGuard(testConnection, nozzle))
+            {
+                var match = guard.FindMeterMatch(10000, 12000, null);
+                Require(match == review, "Manual recovery ignored an invalid sale");
+                match = guard.FindMeterMatch(-1, 11200, null);
+                Require(!match.HasValue, "Unknown opening matched a historical sale before an intervening delivery");
+            }
+        }
+
+        private static void ExerciseConcurrentSale()
+        {
+            Guid nozzle = Guid.NewGuid();
+            Guid saleId = Guid.NewGuid();
+            Guid? secondMatch = null;
+            using (var started = new ManualResetEventSlim())
+            {
+                void TryManualRecovery()
+                {
+                    started.Set();
+                    using (var second = new DispenserSaleGuard(testConnection, nozzle))
+                    {
+                        secondMatch = second.FindMeterMatch(10000, 11200, null, true);
+                    }
+                }
+
+                System.Threading.Tasks.Task worker;
+                using (var first = new DispenserSaleGuard(testConnection, nozzle))
+                {
+                    worker = System.Threading.Tasks.Task.Run(TryManualRecovery);
+                    bool ready = started.Wait(3000);
+                    Require(ready, "The concurrent recovery task did not start");
+                    bool escapedLock = worker.Wait(200);
+                    Require(!escapedLock, "Manual recovery entered during the automatic commit");
+                    CommitSale(saleId, false, 11200, nozzle);
+                    CommitInvoiceLine(saleId);
+                }
+                bool completed = worker.Wait(6000);
+                Require(completed && secondMatch == saleId, "Concurrent recovery failed to adopt the saved sale");
+            }
+        }
+
         private static void Main()
         {
             Guid run = Guid.NewGuid();
@@ -609,6 +872,12 @@ namespace ASFuelControl.DartMithra
                 CreateStationTable(schema, "SalesTransaction");
                 CreateStationTable(schema, "InvoiceLine");
                 Execute(testConnection, "ALTER TABLE dbo.SalesTransaction ADD InvalidSale bit NULL");
+                ExerciseLatestSaleReview();
+                ExerciseMithraLift();
+                ExerciseRepeatedDisplay();
+                ExerciseSaleGuard();
+                ExerciseConcurrentSale();
+                Console.WriteLine("Passed paired 09 lift, DLE CRC, stale display, interval replay, invoice and journal reconciliation checks.");
                 SharedCloseTests.Run(testConnection);
                 ExercisePollingDuringRestore();
                 ExerciseRestartWithClosedDelivery();

@@ -28,6 +28,9 @@ internal static partial class Program
 
     static void InvoiceTypeCorrectionTests()
     {
+        Test("type correction accepts equivalent decimals, keeps the retail credit and issues the current 222 replacement", TypeCorrectionDeliveryReplacement);
+        Test("type correction accepts a newly supplied postal code omitted from the direct 11.1 and pins it on the 1.1", TypeCorrectionPostalCode);
+        Test("type correction reports the field and exact values for a changed sale", TypeCorrectionValueDifference);
         Test("type correction host guard survives JSON numeric round-trip but detects real changes", () => {
             var frozen = Newtonsoft.Json.Linq.JObject.FromObject(new {
                 Invoice = new { TotalAmount = 300.01m, PaymentType = (byte)1,
@@ -175,5 +178,135 @@ internal static partial class Program
             Check(!store.IsChild(plan.ReplacementId, true) && store.IsChild(plan.ReplacementId), "completed child protection mismatch");
             Execute(connection, "DELETE dbo.FiscalInvoiceTypeCorrection WHERE OriginalInvoiceId='" + plan.OriginalId + "';");
         });
+    }
+
+    static void TypeCorrectionDeliveryReplacement()
+    {
+        var source = new Source();
+        var plan = TypeCorrectionPlan(InvoiceProviderCatalog.MyDataKey);
+        source.Invoice.InvoiceType.OfficialEnumerator = 222;
+        source.Invoice.VehiclePlateNumber = "TEST222";
+        var oldMapping = source.Prepare(source.Id, plan.Original.Provider);
+        oldMapping.Invoice.InvoiceSeries.IsDeliveryNote = false;
+        oldMapping.Delivery = null;
+        plan.Original.Invoice = oldMapping;
+        plan.OriginalId = source.Id;
+        var mapping = new MappingContext {
+            Environment = FiscalEnvironment.Test, Company = oldMapping.Company,
+            Countries = new[] { oldMapping.Country },
+            WholesaleCodes = new System.Collections.Generic.HashSet<int> { 222 }
+        };
+        var mapper = new HostInvoiceMapper();
+        plan.ReplacementSource = mapper.MapForTypeCorrection(source.Invoice, mapping);
+        plan.ReplacementSource.Invoice.TotalAmount = 124.0000m;
+        plan.ReplacementSource.Invoice.InvoiceLines[0].Quantity = 50.000m;
+        InvoiceTypeCorrectionPolicy.Validate(plan);
+
+        string json = JsonConvert.SerializeObject(plan);
+        var resumed = InvoiceTypeCorrectionPlan.FromJson(json);
+        InvoiceTypeCorrectionPolicy.RequireCurrentReplacement(resumed, plan.ReplacementSource);
+        var date = new DateTime(2026, 12, 14, 11, 30, 0);
+        var resolver = new InvoiceTypeResolver();
+        var builder = new InvoiceBuilder(resolver);
+        var replacementRequest = resumed.Request(false, 44, "TEST", date);
+        var replacement = builder.Build(replacementRequest);
+        Equal("1.1", replacement.InvoiceHeader.InvoiceType);
+        Equal(true, replacement.InvoiceHeader.DeliveryNote);
+        Equal("TEST222", replacement.InvoiceHeader.VehicleNumber);
+        Equal(date, replacement.InvoiceHeader.DispatchDateTime);
+        Equal("Athens", replacement.InvoiceHeader.OtherDeliveryNoteHeader.DeliveryAddress.City);
+        var creditRequest = resumed.Request(true, 43, "CR", date);
+        var credit = builder.Build(creditRequest);
+        Equal("11.4", credit.InvoiceHeader.InvoiceType);
+        Equal(false, credit.InvoiceHeader.DeliveryNote);
+        Equal(null, credit.InvoiceHeader.OtherDeliveryNoteHeader);
+        Equal(124m, credit.InvoiceSummary.TotalGrossValue);
+
+        plan.ReplacementSource.Delivery.Vehicle = "OTHER222";
+        void CheckChangedDelivery()
+        {
+            InvoiceTypeCorrectionPolicy.RequireCurrentReplacement(resumed, plan.ReplacementSource);
+        }
+        RequireTypeCorrectionDifference(CheckChangedDelivery, "InvoiceHeader.VehicleNumber", "\"TEST222\"", "\"OTHER222\"");
+    }
+
+    static void TypeCorrectionPostalCode()
+    {
+        var plan = TypeCorrectionPlan(InvoiceProviderCatalog.MyDataKey);
+        plan.Original.Invoice.Invoice.Trader.PostalCode = null;
+        plan.ReplacementSource = InvoiceTypeCorrectionPlan.Copy(plan.Original.Invoice);
+        plan.ReplacementSource.Invoice.InvoiceSeries.InvoiceType.IsRetail = false;
+        plan.ReplacementSource.Invoice.Trader.PostalCode = "69100";
+
+        var resolver = new InvoiceTypeResolver();
+        var builder = new InvoiceBuilder(resolver);
+        var receipt = builder.Build(plan.Original.Invoice);
+        string xml = Exedron.Invoicing.Adapters.WorkflowInvoiceXml.BuildForDirectMyData(receipt);
+        var acceptedRequest = Encoding.UTF8.GetBytes(xml);
+        void ValidateSale()
+        {
+            InvoiceTypeCorrectionPolicy.Validate(plan, acceptedRequest);
+        }
+        ValidateSale();
+        var credit = plan.Request(true, 43, "CR", DateTime.Today);
+        var replacement = plan.Request(false, 44, "TEST", DateTime.Today);
+        Equal(null, credit.Invoice.Trader.PostalCode);
+        Equal("69100", replacement.Invoice.Trader.PostalCode);
+
+        var later = InvoiceTypeCorrectionPlan.Copy(plan.ReplacementSource);
+        later.Invoice.Trader.PostalCode = "69101";
+        void CheckLaterChange()
+        {
+            InvoiceTypeCorrectionPolicy.RequireCurrentReplacement(plan, later);
+        }
+        RequireTypeCorrectionDifference(CheckLaterChange, "CounterPart.Address.PostalCode", "\"69100\"", "\"69101\"");
+        plan.Original.Invoice.Invoice.Trader.PostalCode = "11111";
+        RequireTypeCorrectionDifference(ValidateSale, "CounterPart.Address.PostalCode", "\"11111\"", "\"69100\"");
+        plan.Original.Invoice.Invoice.Trader.PostalCode = null;
+        var document = System.Xml.Linq.XDocument.Parse(xml);
+        var ns = document.Root.Name.Namespace;
+        var counterpart = new System.Xml.Linq.XElement(ns + "counterpart");
+        var address = new System.Xml.Linq.XElement(ns + "address");
+        var postalCode = new System.Xml.Linq.XElement(ns + "postalCode", "11111");
+        address.Add(postalCode);
+        counterpart.Add(address);
+        document.Root.Element(ns + "invoice").AddFirst(counterpart);
+        string withPostalCode = document.ToString();
+        acceptedRequest = Encoding.UTF8.GetBytes(withPostalCode);
+        RequireTypeCorrectionDifference(ValidateSale, "CounterPart.Address.PostalCode", "null", "\"69100\"");
+    }
+
+    static void TypeCorrectionValueDifference()
+    {
+        var plan = TypeCorrectionPlan(InvoiceProviderCatalog.MyDataKey);
+        plan.ReplacementSource = InvoiceTypeCorrectionPlan.Copy(plan.Original.Invoice);
+        var invoice = plan.ReplacementSource.Invoice;
+        invoice.InvoiceSeries.InvoiceType.IsRetail = false;
+        invoice.TotalAmount += 0.01m;
+        invoice.NettoAmount += 0.01m;
+        invoice.InvoiceLines[0].NetAmount += 0.01m;
+        void ValidateSale()
+        {
+            InvoiceTypeCorrectionPolicy.Validate(plan);
+        }
+        RequireTypeCorrectionDifference(ValidateSale, "PaymentMethods[0].Amount", "124.0", "124.01");
+        invoice.TotalAmount -= 0.01m;
+        invoice.InvoiceLines[0].DiscountAmount = 0.01m;
+        invoice.DiscountAmount = 0.01m;
+        RequireTypeCorrectionDifference(ValidateSale, "InvoiceLines[0].DiscountAmount", "0.0", "0.01");
+    }
+
+    static void RequireTypeCorrectionDifference(Action action, string path, string original, string current)
+    {
+        try
+        {
+            action();
+        }
+        catch (InvalidOperationException ex)
+        {
+            Equal($"{path} — αρχική τιμή {original}, σημερινή τιμή {current}.", ex.Message);
+            return;
+        }
+        throw new Exception("Expected a correction difference at " + path);
     }
 }

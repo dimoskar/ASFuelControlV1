@@ -21,6 +21,8 @@ namespace ASFuelControl.Windows.UI.Catalogs
         private RadMenuItem heatingCorrectionMenu;
         private RadMenuItem invoiceTypeCorrectionMenu;
         private RadMenuItem myDieselInvoiceCorrectionMenu;
+        private readonly RadMenuItem signedMyDataMenu = new RadMenuItem("Διαβίβαση σημασμένου παραστατικού στο myDATA");
+        private bool sendingSignedInvoice;
         private GridViewImageColumn fiscalFailureColumn;
         private Image fiscalFailureImage;
         public InvoiceCatalog()
@@ -79,6 +81,10 @@ namespace ASFuelControl.Windows.UI.Catalogs
                 }
             };
             radDropDownButton1.Items.Add(myDieselInvoiceCorrectionMenu);
+            signedMyDataMenu.Visibility = ElementVisibility.Collapsed;
+            signedMyDataMenu.Image = Properties.Resources.ResourceManager.GetObject("InvoiceUpload32") as Image;
+            signedMyDataMenu.Click += SendSignedMyDataClick;
+            radDropDownButton1.Items.Add(signedMyDataMenu);
             vm.QueryInvoiceData += Vm_QueryInvoiceData;
             this.Disposed += delegate
             {
@@ -499,10 +505,17 @@ namespace ASFuelControl.Windows.UI.Catalogs
 
                 if (transformation.CreationInvoiceTypeId.HasValue)
                 {
+                    Guid creditTypeId = transformation.CreationInvoiceTypeId.Value;
+                    int cancellationMode = (int)Common.Enumerators.InvoiceTransformationTypeEnum.Cancelation;
+                    bool hasCancellationRule = db.InvoiceTypeTransforms.Any(rule =>
+                        rule.ParentInvoiceTypeId == parentInvoiceTypeId &&
+                        rule.ChildInvoiceTypeId == creditTypeId &&
+                        rule.TransformationMode == cancellationMode);
+                    int creditMode = hasCancellationRule
+                        ? cancellationMode
+                        : (int)Common.Enumerators.InvoiceTransformationTypeEnum.OneToOne;
                     invoiceForm.CreateIntermediateTransformation(selectedInvoices,
-                        transformation.CreationInvoiceTypeId.Value, traderId, vehicleId,
-                        (int)Common.Enumerators.InvoiceTransformationTypeEnum.OneToOne,
-                        transformation.CreationNotesAddition);
+                        creditTypeId, traderId, vehicleId, creditMode, transformation.CreationNotesAddition);
                 }
                 var newInvoiceId = invoiceForm.TransformInvoices(selectedInvoices, invoiceTypeId, traderId,
                     vehicleId, transformation.TransformationMode, !transformation.CreationInvoiceTypeId.HasValue);
@@ -796,6 +809,48 @@ namespace ASFuelControl.Windows.UI.Catalogs
             heatingCorrectionMenu.Visibility = vm.IsAdmin ? ElementVisibility.Visible : ElementVisibility.Collapsed;
             invoiceTypeCorrectionMenu.Visibility = vm.IsAdmin ? ElementVisibility.Visible : ElementVisibility.Collapsed;
             myDieselInvoiceCorrectionMenu.Visibility = vm.IsAdmin ? ElementVisibility.Visible : ElementVisibility.Collapsed;
+            signedMyDataMenu.Visibility = vm.IsAdmin ? ElementVisibility.Visible : ElementVisibility.Collapsed;
+            signedMyDataMenu.Enabled = vm.IsAdmin && !sendingSignedInvoice;
+        }
+
+        private Data.InvoiceCatalogView SelectedSignedMyDataInvoice()
+        {
+            var checkedRows = vm.Invoices.Where(row => row.Selected).Take(2).ToArray();
+            if (checkedRows.Length == 0) return invoiceRadGridView.CurrentRow?.DataBoundItem as Data.InvoiceCatalogView;
+            return checkedRows.Length == 1 ? checkedRows[0] : null;
+        }
+
+        private async void SendSignedMyDataClick(object sender, EventArgs e)
+        {
+            if (sendingSignedInvoice) return;
+            var invoice = SelectedSignedMyDataInvoice();
+            if (invoice == null)
+            {
+                RadMessageBox.Show(this, "Επιλέξτε ένα μόνο παραστατικό για διαβίβαση στο myDATA.", "myDATA", MessageBoxButtons.OK, RadMessageIcon.Info);
+                return;
+            }
+            Guid id = invoice.InvoiceId;
+            string title = "myDATA — " + invoice.InvoiceTypeDesc + " " + invoice.Series + " " + invoice.Number;
+            sendingSignedInvoice = true;
+            signedMyDataMenu.Enabled = false;
+            string Submit()
+            {
+                return Threads.SharedInvoiceRuntime.SendSignedInvoiceToMyData(id);
+            }
+            try
+            {
+                string message = await Task.Run(Submit);
+                if (!IsDisposed) RadMessageBox.Show(this, message, title, MessageBoxButtons.OK, RadMessageIcon.Info);
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed) RadMessageBox.Show(this, ex.Message, title, MessageBoxButtons.OK, RadMessageIcon.Error);
+            }
+            finally
+            {
+                sendingSignedInvoice = false;
+                if (!IsDisposed) RefreshData();
+            }
         }
 
         private void btnPrint_Click(object sender, EventArgs e)

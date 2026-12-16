@@ -92,6 +92,8 @@ namespace ASFuelControl.Common.Sales
             get { return this.saleCompleted; }
         }
         public bool SaleProcessed { set; get; }
+        public bool ExistingSaleAcknowledged { set; get; }
+        public bool IsManualRecovery { set; get; }
         public TankSaleData[] TankData { set; get; }
         public bool IsOnSale { set; get; }
         public Guid SalesId { private set; get; }

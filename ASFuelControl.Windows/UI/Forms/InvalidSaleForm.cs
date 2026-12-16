@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text;
 using System.Windows.Forms;
 using Telerik.WinControls.UI;
+using Telerik.OpenAccess;
 
 namespace ASFuelControl.Windows.UI.Forms
 {
@@ -16,6 +17,7 @@ namespace ASFuelControl.Windows.UI.Forms
         private List<Data.SalesTransaction> sales = new List<Data.SalesTransaction>();
         VirtualDevices.VirtualDispenser currentDispenser;
         private readonly Image printImage;
+        private Guid? duplicateOf;
 
         public InvalidSaleForm()
         {
@@ -39,6 +41,7 @@ namespace ASFuelControl.Windows.UI.Forms
 
         private void salesTransactionBindingSource_PositionChanged(object sender, EventArgs e)
         {
+            duplicateOf = null;
             if (this.salesTransactionBindingSource.Position < 0)
                 return;
             Data.SalesTransaction sale = this.salesTransactionBindingSource.Current as Data.SalesTransaction;
@@ -67,6 +70,31 @@ namespace ASFuelControl.Windows.UI.Forms
             this.priceTotal2.Value = decimal.Round(totalDiff * sale.UnitPrice, 2);
             this.unitPrice2.Value = sale.UnitPrice;
             bool emptyLift = Common.Sales.SaleData.AreMeterReadingsUnchanged(sale.TotalizerStart, sale.TotalizerEnd);
+            if (!emptyLift)
+            {
+                try
+                {
+                    using (var guard = new Data.Implementation.DispenserSaleGuard(Properties.Settings.Default.DBConnection, sale.NozzleId))
+                    {
+                        duplicateOf = guard.FindMeterMatch(sale.TotalizerStart, sale.TotalizerEnd, sale.SalesTransactionId);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logging.Logger.Instance.LogToFile("Check dispenser sale", ex);
+                    // The click always checks again under the write lock.
+                }
+            }
+            if (duplicateOf.HasValue)
+            {
+                this.radButton1.Text = "Έλεγχος διπλής\r\nπώλησης";
+                this.radButton1.Enabled = true;
+                this.radButton1.Image = null;
+                this.radRadioButton1.Enabled = false;
+                this.radRadioButton2.Enabled = false;
+                this.radCheckBox1.Enabled = false;
+                return;
+            }
             this.radButton1.Text = emptyLift ? "Κλείσιμο χωρίς\r\nπαραστατικό" : "Εκτύπωση Παραστατικού";
             this.radButton1.Image = emptyLift ? null : this.printImage;
             this.radCheckBox1.Enabled = !emptyLift;
@@ -107,18 +135,42 @@ namespace ASFuelControl.Windows.UI.Forms
                     return;
             }
             Guid saleId = sale.SalesTransactionId;
+            Guid? confirmedDuplicate = duplicateOf;
+            if (confirmedDuplicate.HasValue)
+            {
+                string message = "Υπάρχει παραστατικό για την πώληση " + confirmedDuplicate.Value +
+                    " με τον ίδιο τελικό μετρητή. Να μηδενιστεί η εκκρεμής εγγραφή χωρίς νέο παραστατικό;";
+                var answer = MessageBox.Show(this, message, "Έλεγχος διπλής πώλησης", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                if (answer != DialogResult.Yes)
+                    return;
+            }
             try
             {
                 // Re-read after every click, including a retry after a lost commit response.
+                using (var guard = new Data.Implementation.DispenserSaleGuard(Properties.Settings.Default.DBConnection, sale.NozzleId))
                 using (var db = new Data.DatabaseModel(Properties.Settings.Default.DBConnection))
                 {
                     var current = db.SalesTransactions.Single(s => s.SalesTransactionId == saleId);
+                    if (current.NozzleId != sale.NozzleId)
+                        throw new InvalidOperationException("Το ακροσωλήνιο άλλαξε. Ανοίξτε ξανά την πώληση.");
+                    var store = new Data.Implementation.PendingDeliveryStore(current.Nozzle.Dispenser.CommunicationControllerId, Properties.Settings.Default.DBConnection);
+                    var latest = store.LoadLatestReview(current.NozzleId);
+                    if (latest == null || latest.SalesTransactionId != saleId)
+                    {
+                        this.currentDispenser.ResolveReviewSale(saleId);
+                        this.Close();
+                        return;
+                    }
                     if (current.TotalizerEnd < 0)
                         throw new InvalidOperationException("Ο τελικός μετρητής δεν είναι διαθέσιμος.");
                     bool invoiced = db.InvoiceLines.Any(l => l.SaleTransactionId == saleId);
                     bool emptyLift = Common.Sales.SaleData.AreMeterReadingsUnchanged(current.TotalizerStart, current.TotalizerEnd);
                     bool resolveUninvoiced = current.InvalidSale == true && !invoiced;
-                    if (resolveUninvoiced && emptyLift)
+                    Guid? matched = guard.FindMeterMatch(current.TotalizerStart, current.TotalizerEnd, saleId);
+                    if (resolveUninvoiced && matched != confirmedDuplicate)
+                        throw new InvalidOperationException("Τα στοιχεία της πώλησης άλλαξαν. Ανοίξτε ξανά την πώληση για έλεγχο.");
+                    bool closeWithoutInvoice = emptyLift || matched.HasValue;
+                    if (resolveUninvoiced && closeWithoutInvoice)
                     {
                         current.Volume = 0;
                         current.VolumeNormalized = 0;
@@ -140,8 +192,9 @@ namespace ASFuelControl.Windows.UI.Forms
                             throw new InvalidOperationException("Ελέγξτε τις ρυθμίσεις εκτύπωσης της αντλίας.");
                     }
                     current.InvalidSale = false;
+                    current.CRC = current.CalculateCRC32();
                     db.SaveChanges();
-                    if (resolveUninvoiced && !emptyLift)
+                    if (resolveUninvoiced && !closeWithoutInvoice)
                     {
                         var nozzle = this.currentDispenser.Nozzles.First(n => n.NozzleId == current.NozzleId);
                         this.currentDispenser.AddSale(nozzle, current.Volume, current.TotalPrice);

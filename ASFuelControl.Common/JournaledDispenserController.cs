@@ -7,7 +7,7 @@ namespace ASFuelControl.Common
 {
     // Installed dispenser plug-ins may implement IController directly. Keep their
     // wire protocol intact and journal their public sale, meter and status data.
-    public sealed class JournaledDispenserController : IController, IPendingDeliveryRecovery, IDeliveryAuthorization
+    public sealed class JournaledDispenserController : IController, IPendingDeliveryRecovery, IDeliveryAuthorization, INozzleReviewAuthorization
     {
         private readonly IController driver;
         private IPendingDeliveryStore store;
@@ -56,6 +56,12 @@ namespace ASFuelControl.Common
         {
             var pump = FindPump(channel, address);
             return pump == null ? DeliveryAuthorizationState.Checking : pump.PendingDelivery.AuthorizationState;
+        }
+
+        public void SetNozzleReviewCheck(int channel, int address, Func<int, bool> blocked)
+        {
+            var pump = FindPump(channel, address);
+            pump.NozzleReviewCheck = blocked;
         }
 
         public void SetSavedMeterCheck(int channel, int address, Func<bool> missingMeter)
@@ -247,7 +253,7 @@ namespace ASFuelControl.Common
         public bool ResumeDispenser(int channel, int address)
         {
             var pump = FindPump(channel, address);
-            if (pump == null || (pump.MissingSavedMeter != null && pump.MissingSavedMeter()) ||
+            if (pump == null || pump.AuthorizationBlockedByReview() ||
                 pump.PendingDelivery.AuthorizationState != DeliveryAuthorizationState.Available)
                 return false;
             return driver.ResumeDispenser(channel, address);

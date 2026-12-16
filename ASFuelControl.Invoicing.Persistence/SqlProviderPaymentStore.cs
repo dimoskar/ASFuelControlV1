@@ -69,7 +69,10 @@ namespace ASFuelControl.Invoicing.Persistence
                     "A voided payment requires an audited payment-method change before a new authorization.");
             string requestJson = SqlFiscalDatabase.Json(request);
             var payload = Encoding.UTF8.GetBytes(requestJson);
-            if (latest != null && latest.State != "Voided" && latest.State != "Declined" && latest.State != "Failed")
+            if (latest?.State == ProviderPaymentAttemptStates.Superseded &&
+                !HasPaymentMethodChangeAfter(request.WorkflowContext, latest.UpdatedUtc, latest.Id))
+                throw new InvalidOperationException("Η παλιά προσπάθεια POS έχει αντικατασταθεί.");
+            if (latest != null && latest.State != ProviderPaymentAttemptStates.Superseded && latest.State != "Voided" && latest.State != "Declined" && latest.State != "Failed")
             {
                 if (latest.Scope != scope || !latest.Payload.SequenceEqual(payload)) throw new InvalidOperationException("Payment settings/amount changed; reconcile the original payment first.");
                 return SqlFiscalDatabase.Read<Snapshot>(latest.Snapshot).Attempt;
@@ -86,7 +89,7 @@ namespace ASFuelControl.Invoicing.Persistence
             return attempt;
         }
         private static bool HasPaymentMethodChangeAfter(
-            string workflowContext, DateTime paymentUpdatedUtc)
+            string workflowContext, DateTime paymentUpdatedUtc, Guid? supersededId = null)
         {
             if (string.IsNullOrWhiteSpace(workflowContext))
             {
@@ -115,7 +118,7 @@ namespace ASFuelControl.Invoicing.Persistence
                         previousPaymentType.ToString() !=
                         paymentType.ToString();
                     if (paymentTypeChanged &&
-                        changedUtc > paymentUpdatedUtc)
+                        (supersededId.HasValue ? (Guid?)change["PaymentChangeAttemptId"] == supersededId : changedUtc > paymentUpdatedUtc))
                     {
                         return true;
                     }
@@ -313,7 +316,14 @@ namespace ASFuelControl.Invoicing.Persistence
             if (!new[] { "Unknown", "Declined", "Mismatch", "Failed" }.Contains(state)) throw new ArgumentException("Invalid payment failure state.");
             // Failed means no authorization was dispatched; after Pending an ambiguous failure is Unknown.
             var allowed = state == "Failed" ? new[] { "Prepared", "SignaturePending", "SignatureReady", "Pending", "Unknown" } : new[] { "Pending", "Unknown" };
-            Update(id, allowed, state, s => { s.ErrorCode = errorCode; s.ErrorMessage = errorMessage; });
+            void SaveFailure(Snapshot saved)
+            {
+                saved.ErrorCode = errorCode;
+                saved.ErrorMessage = errorMessage;
+                if (state == "Unknown")
+                    saved.UnconfirmedOutcomes = Math.Min(saved.UnconfirmedOutcomes + 1, AutomaticPaymentFailureLimit);
+            }
+            Update(id, allowed, state, SaveFailure);
         }
         public void MarkInvoiceSubmitted(Guid id) { Update(id, new[] { "Approved", "Invoiced" }, "Invoiced", s => { }); }
         public void MarkVoidPending(Guid id, string voidTransactionUid)
@@ -357,7 +367,181 @@ namespace ASFuelControl.Invoicing.Persistence
             public string ErrorCode, ErrorMessage;
             public RetryDecision AutomaticRetry;
             public RetryDecision OperatorRetry;
+            [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+            public string PaymentChangeConfirmedBy;
+            [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+            public int UnconfirmedOutcomes;
         }
+
+        private const int AutomaticPaymentFailureLimit = 3;
+
+        public static bool RequiresManualRecovery(SqlFiscalDatabase database, IFiscalDocumentLease lease, FiscalAttemptEvidence payment)
+        {
+            if (payment == null || payment.Operation != "Payment" || payment.State != "Unknown" ||
+                payment.PayloadFormat != "provider-payment.v2.json") return false;
+            var saved = SqlFiscalDatabase.Read<Snapshot>(payment.SnapshotJson);
+            if (saved.UnconfirmedOutcomes >= AutomaticPaymentFailureLimit) return true;
+
+            // Older installations only persisted each lookup in the gateway journal.
+            // Type 3 is the final terminal lookup of an unresolved recovery cycle.
+            bool HasRepeatedLookups(SqlFiscalDatabase.Lease held, System.Data.SqlClient.SqlTransaction transaction)
+            {
+                int lookups = 0;
+                using (var command = SqlFiscalDatabase.Command(held.Connection, transaction, SqlStatements.ReadPaymentEvents, "@uid", saved.Attempt.TransactionUid))
+                using (var reader = command.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        string json = reader.GetString(0);
+                        var exchange = SqlFiscalDatabase.Read<PaymentGatewayEvent>(json);
+                        if (exchange.InputType == "3" && ++lookups >= AutomaticPaymentFailureLimit) return true;
+                    }
+                }
+                return false;
+            }
+            return database.Locked<bool>(lease, HasRepeatedLookups);
+        }
+
+        // The invoice lease serializes this decision with gateway dispatch/recovery.
+        // Re-read the raw exchanges as a terminal response can precede its projection.
+        internal static Guid? ReviewPaymentChange(SqlFiscalDatabase db, SqlFiscalDatabase.Lease lease,
+            System.Data.SqlClient.SqlTransaction transaction, Guid? confirmedAttemptId, string confirmedBy)
+        {
+            var payments = db.Load(lease, transaction, "Payment");
+            var latest = payments.LastOrDefault();
+            if (latest == null || !IsUnresolvedSaleState(latest.State) ||
+                confirmedAttemptId.HasValue && confirmedAttemptId.Value != latest.Id)
+                return null;
+
+            var candidates = new System.Collections.Generic.List<SqlFiscalDatabase.JournalEntry>();
+            foreach (var entry in payments)
+            {
+                if (entry.Operation != "Payment") return null;
+                if (entry.State == ProviderPaymentAttemptStates.Superseded) continue;
+                if (!IsUnresolvedSaleState(entry.State) || entry.Format != "provider-payment.v2.json") return null;
+                var snapshot = SqlFiscalDatabase.Read<Snapshot>(entry.Snapshot);
+                var attempt = snapshot.Attempt;
+                string json = Encoding.UTF8.GetString(entry.Payload);
+                var request = SqlFiscalDatabase.Read<ProviderPaymentAttemptRequest>(json);
+                if (request.InvoiceId != lease.Document.DocumentId || request.Operation != ProviderPaymentOperation.Sale ||
+                    request.OriginalInvoiceId.HasValue || request.OriginalPaymentAttemptId.HasValue || attempt == null ||
+                    attempt.Id != entry.Id || attempt.InvoiceId != request.InvoiceId || attempt.Operation != request.Operation ||
+                    attempt.State != entry.State || string.IsNullOrWhiteSpace(attempt.TransactionUid) ||
+                    attempt.TerminalId != request.TerminalId || attempt.AmountMinorUnits != request.AmountMinorUnits ||
+                    snapshot.Authorization != null || !string.IsNullOrWhiteSpace(attempt.TransactionId) ||
+                    !string.IsNullOrWhiteSpace(attempt.AuthorizationCode) || !string.IsNullOrWhiteSpace(attempt.Rrn) ||
+                    !string.IsNullOrWhiteSpace(attempt.ResponseTerminalId) || attempt.ResponseTransactionType.HasValue ||
+                    attempt.ResponsePaymentType.HasValue || attempt.ResponseAmountMinorUnits.HasValue ||
+                    !string.IsNullOrWhiteSpace(attempt.VoidTransactionUid))
+                    return null;
+                var events = ReadEvents(lease, transaction, attempt.TransactionUid);
+                if (events.Any(HasPaymentData)) return null;
+                candidates.Add(entry);
+            }
+
+            if (HasLoggedPaymentResponse(lease, transaction)) return null;
+            var sessions = db.Load(lease, transaction, "ProviderSession");
+            foreach (var entry in sessions)
+            {
+                if (entry.Operation != "SignPayment") return null;
+                var session = SqlFiscalDatabase.Read<IlydaPosSession>(entry.Snapshot);
+                if (session.InvoiceId != lease.Document.DocumentId || !string.IsNullOrEmpty(session.PaymentState) ||
+                    !string.IsNullOrEmpty(session.PaymentRequestJson) || !string.IsNullOrEmpty(session.PaymentResponseJson))
+                    return null;
+                if (entry.State == "Cancelled" || entry.State == "Rejected" ||
+                    entry.State == ProviderPaymentAttemptStates.Superseded) continue;
+                if (entry.State != "Ready" && entry.State != "Unknown" && entry.State != "Requesting" &&
+                    entry.State != "Expired" && entry.State != "CancelPending") return null;
+                candidates.Add(entry);
+            }
+
+            if (confirmedAttemptId.HasValue)
+            {
+                foreach (var entry in candidates)
+                {
+                    string previousState = entry.State;
+                    bool StillCurrent(SqlFiscalDatabase.JournalEntry previous)
+                    {
+                        return previous.State == previousState;
+                    }
+                    long previousRevision = entry.Revision;
+                    entry.Revision++;
+                    entry.State = ProviderPaymentAttemptStates.Superseded;
+                    entry.UpdatedUtc = DateTime.UtcNow;
+                    if (entry.Family == "Payment")
+                    {
+                        var snapshot = SqlFiscalDatabase.Read<Snapshot>(entry.Snapshot);
+                        snapshot.Attempt.State = entry.State;
+                        snapshot.PaymentChangeConfirmedBy = confirmedBy;
+                        entry.Snapshot = SqlFiscalDatabase.Json(snapshot);
+                    }
+                    else
+                    {
+                        var session = SqlFiscalDatabase.Read<IlydaPosSession>(entry.Snapshot);
+                        session.State = entry.State;
+                        entry.Snapshot = SqlFiscalDatabase.Json(session);
+                    }
+                    db.Write(lease, transaction, entry, previousRevision, false, StillCurrent);
+                }
+            }
+            return latest.Id;
+        }
+
+        private static bool IsUnresolvedSaleState(string state)
+        {
+            return state == "Unknown" || state == "Mismatch" || state == "Failed" || state == "Declined" ||
+                state == "Pending" || state == "SignaturePending" || state == "SignatureReady" || state == "Prepared";
+        }
+
+        private static bool HasPaymentData(PaymentGatewayEvent exchange)
+        {
+            return exchange.InputType != "SIGNATURE" && ResponseHasPaymentData(exchange.ResponseJson);
+        }
+
+        // GBridge records HTTP exchanges and payment events independently. Either journal
+        // may contain a terminal reply if the other write failed.
+        private static bool HasLoggedPaymentResponse(SqlFiscalDatabase.Lease lease, System.Data.SqlClient.SqlTransaction transaction)
+        {
+            const string query = "SELECT RequestJson,ResponseJson FROM dbo.FiscalHttpExchange WHERE InvoiceId=@invoice AND ResponseJson IS NOT NULL";
+            using (var command = SqlFiscalDatabase.Command(lease.Connection, transaction, query, "@invoice", lease.Document.DocumentId))
+            using (var reader = command.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    string requestJson = reader.GetString(0);
+                    var request = SqlFiscalDatabase.Read<InvoiceRequestLog>(requestJson);
+                    if (request.Integration != "GBridge") continue;
+                    string responseJson = reader.GetString(1);
+                    var reply = SqlFiscalDatabase.Read<InvoiceResponseLog>(responseJson);
+                    if (ResponseHasPaymentData(reply.Body)) return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool ResponseHasPaymentData(string body)
+        {
+            if (string.IsNullOrWhiteSpace(body)) return false;
+            try
+            {
+                var response = JObject.Parse(body);
+                var data = response.GetValue("EFTReplyData", StringComparison.OrdinalIgnoreCase);
+                return HasValue(data);
+            }
+            catch (Newtonsoft.Json.JsonException)
+            {
+                // An unreadable response cannot establish the absence of transaction data.
+                return true;
+            }
+        }
+
+        private static bool HasValue(JToken token)
+        {
+            if (token == null || token.Type == JTokenType.Null) return false;
+            if (token is JContainer) return token.Children().Any(HasValue);
+            return token.Type != JTokenType.String || !string.IsNullOrWhiteSpace((string)token);
+        }
+
         private sealed class RetryDecision
         {
             public string Policy, PreviousOutcome, PreviousTransactionUid, NewTransactionUid;

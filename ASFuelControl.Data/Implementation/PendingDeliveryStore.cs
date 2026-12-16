@@ -5,6 +5,12 @@ using ASFuelControl.Common.Sales;
 
 namespace ASFuelControl.Data.Implementation
 {
+    public sealed class DispenserReviewSale
+    {
+        public Guid SalesTransactionId { get; set; }
+        public decimal ClosingMeter { get; set; }
+    }
+
     public sealed class PendingDeliveryStore : IPendingDeliveryStore
     {
         private readonly Guid controllerId;
@@ -47,6 +53,56 @@ namespace ASFuelControl.Data.Implementation
                     }
                     return rows.ToArray();
                 }
+            }
+        }
+
+        public DispenserReviewSale LoadLatestReview(Guid nozzleId)
+        {
+            const string sql = @"SELECT latest.SalesTransactionId, latest.TotalizerEnd
+                FROM (SELECT TOP (1) SalesTransactionId, TotalizerEnd, InvalidSale
+                      FROM dbo.SalesTransaction WHERE NozzleId = @nozzle
+                      ORDER BY TransactionTimeStamp DESC, SalesTransactionId DESC) latest
+                WHERE latest.InvalidSale = 1";
+            using (var connection = new SqlConnection(connectionString))
+            using (var command = new SqlCommand(sql, connection))
+            {
+                command.CommandTimeout = 2;
+                command.Parameters.AddWithValue("@nozzle", nozzleId);
+                connection.Open();
+                using (var reader = command.ExecuteReader())
+                {
+                    if (!reader.Read())
+                        return null;
+                    return new DispenserReviewSale
+                    {
+                        SalesTransactionId = reader.GetGuid(0),
+                        ClosingMeter = reader.GetDecimal(1)
+                    };
+                }
+            }
+        }
+
+        public bool HasUnsettledMeter(int channel, int address, int nozzle, decimal previousClose, decimal currentMeter)
+        {
+            const string sql = @"SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM dbo.PendingDelivery p
+                WHERE p.ControllerId=@controller AND p.Channel=@channel AND p.Address=@address AND p.Nozzle=@nozzle
+                  AND (p.EndTotal=@current OR
+                       (p.EndTotal IS NULL AND p.Opening=@previous AND @current>=p.Opening))
+                  AND NOT EXISTS (SELECT 1 FROM dbo.SalesTransaction s WHERE s.SalesTransactionId=p.DeliveryId)
+                ) THEN 1 ELSE 0 END";
+            using (var connection = new SqlConnection(connectionString))
+            using (var command = new SqlCommand(sql, connection))
+            {
+                command.CommandTimeout = 2;
+                command.Parameters.AddWithValue("@controller", controllerId);
+                command.Parameters.AddWithValue("@channel", channel);
+                command.Parameters.AddWithValue("@address", address);
+                command.Parameters.AddWithValue("@nozzle", nozzle);
+                command.Parameters.AddWithValue("@previous", previousClose);
+                command.Parameters.AddWithValue("@current", currentMeter);
+                connection.Open();
+                return (int)command.ExecuteScalar() == 1;
             }
         }
 

@@ -28,6 +28,14 @@ namespace ASFuelControl.Windows.UI.Catalogs
             this.radPageView1.SelectedPage = radPageViewPage1;
         }
 
+        private void OpenShiftReports(object sender, EventArgs e)
+        {
+            using (var form = new Reports.ShiftHistoryForm(Properties.Settings.Default.DBConnection))
+            {
+                form.ShowDialog(this);
+            }
+        }
+
         private void radButton1_Click(object sender, EventArgs e)
         {
             UI.SettingForms.MainSettingsForm settingsForm = new SettingForms.MainSettingsForm();

@@ -31,7 +31,7 @@ namespace ASFuelControl.Invoicing
             details.InvoiceSeries = invoice.Series;
             int sign = code == 175 ? -1 : 1;
             details.InvoiceTotal = sign * (float)invoice.TotalAmount.Value;
-            var lines = invoice.InvoiceLines.OrderBy(l => l.InvoiceLineId).ToArray();
+            var lines = invoice.InvoiceLines.ToArray();
             if (lines.Length == 0 || lines.Any(l => l.InvoiceLineId == Guid.Empty || l.InvoiceId != invoice.InvoiceId) ||
                 lines.Select(l => l.InvoiceLineId).Distinct().Count() != lines.Length)
                 throw new InvalidOperationException("Owned invoice lines with unique saved identities are required.");
@@ -46,9 +46,15 @@ namespace ASFuelControl.Invoicing
             if (trader != null) wire.Doc.ReceiverHeader = new Receiverheader { TaxID = trader.TaxRegistrationNumber,
                 PrintLine = string.Format("{0}\n{1}\n{2} {3} {4}\nΑΦΜ:{5}\n{6}", trader.Name, trader.Occupation,
                     trader.Address, trader.ZipCode, trader.City, trader.TaxRegistrationNumber, trader.TaxRegistrationOffice) };
+            string format = SamtecFiscalSigner.Format;
             if (wire.InputType == 1)
             {
-                wire.Doc.TransactionLines = lines.Select((l, index) => {
+                var fuelSummary = SummarizeFuelLines(invoice, lines);
+                if (fuelSummary != null)
+                {
+                    format = SamtecFiscalSigner.FuelSummaryFormat;
+                }
+                wire.Doc.TransactionLines = fuelSummary != null ? new[] { fuelSummary } : lines.Select((l, index) => {
                     decimal price = SamtecVatInclusiveUnitPrice(l, lines.Length == 1);
                     // Quantity is a three-decimal physical measure. The Samtec
                     // contract does not impose that limit on the VAT-inclusive
@@ -97,7 +103,54 @@ namespace ASFuelControl.Invoicing
                     EftposTransType = 0,
                     Value = (code == 169 || code == 175 ? -1 : 1) * decimal.Round(invoice.TotalAmount.Value, 2) } };
             }
-            return SamtecFiscalSigner.Prepare(document, scope, wire);
+            return SamtecFiscalSigner.Prepare(document, scope, wire, format);
+        }
+
+        public static Transactionline SummarizeFuelLines(Data.Invoice invoice, Data.InvoiceLine[] lines)
+        {
+            if (lines.Length < 2)
+            {
+                return null;
+            }
+            var first = lines[0];
+            int fuelCode = first.FuelType?.EnumeratorValue ?? 0;
+            bool allFuel = lines.All(line => line.FuelType != null && line.FuelType.EnumeratorValue > 0);
+            if (!allFuel)
+            {
+                return null;
+            }
+            decimal quantity = 0m;
+            decimal gross = 0m;
+            decimal vat = 0m;
+            decimal net = 0m;
+            foreach (var line in lines)
+            {
+                if (fuelCode <= 0 || line.FuelType?.EnumeratorValue != fuelCode || line.VatPercentage != first.VatPercentage)
+                {
+                    throw new InvalidOperationException("Ελέγξτε τις γραμμές καυσίμου. Για μία συγκεντρωτική γραμμή Samtec απαιτείται ίδιος κωδικός καυσίμου και ίδιος συντελεστής ΦΠΑ.");
+                }
+                quantity += decimal.Round(line.Volume, 3);
+                gross += decimal.Round(line.TotalPrice, 2);
+                vat += decimal.Round(line.VatAmount, 2);
+                net += decimal.Round(line.TotalPrice - line.VatAmount, 2);
+            }
+            if (quantity <= 0 || gross <= 0 || net + vat != gross)
+            {
+                throw new InvalidOperationException("Ελέγξτε την ποσότητα και τα σύνολα καθαρής αξίας, ΦΠΑ και μικτής αξίας του παραστατικού.");
+            }
+            bool exempt = first.VatPercentage == 0 && invoice.Trader?.VatExemption == true;
+            int exemption = exempt ? VatExemptionReasonCatalog.GetCodeOrDefault(invoice.Trader.VatExemptionReason, 11) : 0;
+            return new Transactionline
+            {
+                LineNo = 1, ClassCategory = 1, MeasurementUnit = 3,
+                FuelCode = fuelCode, Code = fuelCode.ToString(CultureInfo.InvariantCulture),
+                Description = first.FuelType.Name, SaleQty = quantity,
+                ItemAmount = decimal.Round(gross / quantity, 5, MidpointRounding.ToEven),
+                NetAmount = net, VatAmount = vat,
+                GrossAmount = invoice.InvoiceType.OfficialEnumerator == 175 ? -gross : gross,
+                VatRate = first.VatPercentage.ToString("0.00", CultureInfo.InvariantCulture),
+                VatExCategory = exemption
+            };
         }
 
         private static bool HasDiscount(Data.InvoiceLine line)

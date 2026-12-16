@@ -237,6 +237,11 @@ namespace ASFuelControl.Windows.UI.Controls
                 this.labelStatus.Text = "Αποθήκευση";
                 detail = "Αναμονή αποθήκευσης της προηγούμενης πώλησης.";
             }
+            else if (authorization == Common.DeliveryAuthorizationState.WaitingForSaleReview)
+            {
+                this.labelStatus.Text = "Έλεγχος πώλησης";
+                detail = "Το ακροσωλήνιο της πώλησης είναι σε αναμονή. Ανοίξτε την πώληση από το κόκκινο κουμπί παραστατικών.";
+            }
             this.toolTip1.SetToolTip(this.labelStatus, detail);
             if (this.dispenser.ActiveNozzle != null)
             {

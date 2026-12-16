@@ -152,7 +152,7 @@ namespace ASFuelControl.Windows.Threads
             // projection even when a later eligibility check excludes the row,
             // and show the accepted MARK instead of the default numeric zero.
             acceptedMark?.Invoke(originalMark);
-            ProjectAcceptedTypeCorrectionEvidence(invoice.InvoiceId, response, originalMark);
+            ProjectAcceptedSubmissionEvidence(invoice.InvoiceId, response, originalMark);
 
             if (invoice.ChildInvoiceRelations.Any())
                 throw new InvalidOperationException("Έχουν ήδη εκδοθεί μεταγενέστερα συσχετισμένα παραστατικά / πιστώσεις για το παραστατικό.");
@@ -173,7 +173,7 @@ namespace ASFuelControl.Windows.Threads
                 if (invoice.PaymentType != 0 && invoice.PaymentType != 1)
                     throw new InvalidOperationException("Επιτρέπονται μόνο μετρητά ή επί πιστώσει, χωρίς POS/IRIS.");
                 if (invoice.InvoiceType.TransactionType != 0 || invoice.InvoiceType.HasFinancialTransactions == false ||
-                    invoice.InvoiceType.ForcesDelivery == true)
+                    invoice.InvoiceType.ForcesDelivery == true && !HostInvoiceMapper.IsInvoiceWithDelivery(invoice.InvoiceType))
                     throw new InvalidOperationException("Απαιτείται οικονομικό παραστατικό πώλησης χωρίς υποχρεωτική διακίνηση.");
 
                 var credit = db.InvoiceTypes.SingleOrDefault(type => type.InvoiceTypeId == retailCreditType);
@@ -188,22 +188,15 @@ namespace ASFuelControl.Windows.Threads
                 mapping.Company = ReadHostCompany();
                 mapping.Environment = route.TestMode ? FiscalEnvironment.Test : FiscalEnvironment.Production;
                 var live = new HostInvoiceMapper().MapForTypeCorrection(invoice, mapping);
-                var builder = new InvoiceBuilder(new InvoiceTypeResolver());
-                if (builder.Build(live).InvoiceHeader.InvoiceType != "1.1")
-                    throw new InvalidOperationException("Με τις τρέχουσες ρυθμίσεις το παραστατικό δεν επιλύεται ως 1.1.");
-                var comparison = InvoiceTypeCorrectionPlan.Copy(live);
-                comparison.Invoice.InvoiceSeries.InvoiceType.IsRetail = true;
-                if (JsonConvert.SerializeObject(builder.Build(comparison)) != JsonConvert.SerializeObject(builder.Build(snapshot.Invoice)))
-                    throw new InvalidOperationException("Τα σημερινά στοιχεία διαφέρουν από την αποθηκευμένη αρχική έκδοση πέρα από τον τύπο 11.1/1.1.");
-
                 var plan = new InvoiceTypeCorrectionPlan {
                     OriginalId = invoice.InvoiceId, CreditId = creditId, ReplacementId = Guid.NewGuid(),
                     OriginalTypeId = invoice.InvoiceTypeId, CreditTypeId = retailCreditType,
                     OriginalAttemptId = submission.AttemptId, OriginalDescription = invoice.Description,
                     CreditSeries = creditSeries, ReplacementSeries = invoice.Series ?? "", OriginalMark = originalMark,
-                    DirectCancellation = direct, Original = snapshot, Host = store.ReadHost(invoice.InvoiceId)
+                    DirectCancellation = direct, Original = snapshot, ReplacementSource = live, Host = store.ReadHost(invoice.InvoiceId)
                 };
-                InvoiceTypeCorrectionPolicy.Validate(plan);
+                var acceptedRequest = direct ? submission.RequestPayload : null;
+                InvoiceTypeCorrectionPolicy.Validate(plan, acceptedRequest);
                 return plan;
             }
         }
@@ -232,12 +225,13 @@ namespace ASFuelControl.Windows.Threads
                 throw new InvalidOperationException("Η φορολογική σήμανση της αρχικής ροής δεν έχει συμφωνηθεί ως επιτυχής.");
         }
 
-        private static void ProjectAcceptedTypeCorrectionEvidence(Guid invoiceId, InvoiceResponse response,
+        private static void ProjectAcceptedSubmissionEvidence(Guid invoiceId, InvoiceResponse response,
             long acceptedMark)
         {
             using (var db = new Data.DatabaseModel(Properties.Settings.Default.DBConnection))
             {
                 var row = db.MyDataInvoices.SingleOrDefault(item => item.InvoiceId == invoiceId);
+                SharedInvoicePrinting.RestoreIlydaProviderUrl(invoiceId, row, response);
                 if (row == null)
                 {
                     row = new Data.MyDataInvoice {
@@ -259,7 +253,7 @@ namespace ASFuelControl.Windows.Threads
 
         private static InvoiceTypeCorrectionRow InvoiceTypeSavedRow(InvoiceTypeCorrectionRecord row)
         {
-            var plan = JsonConvert.DeserializeObject<InvoiceTypeCorrectionPlan>(row.PlanJson);
+            var plan = InvoiceTypeCorrectionPlan.FromJson(row.PlanJson);
             using (var db = new Data.DatabaseModel(Properties.Settings.Default.DBConnection))
             {
                 var credit = row.CreditInvoiceId.HasValue ? db.Invoices.SingleOrDefault(i => i.InvoiceId == row.CreditInvoiceId.Value) : null;
@@ -301,7 +295,9 @@ namespace ASFuelControl.Windows.Threads
                             {
                                 var latest = PrepareInvoiceTypeCorrectionPlan(lease, db.Invoices.Single(i => i.InvoiceId == row.Id),
                                     row.Plan.Original, row.Plan.CreditTypeId, store);
-                                if (!SqlHeatingCorrectionStore.SameHost(row.Plan.Host, latest.Host) || row.Plan.OriginalAttemptId != latest.OriginalAttemptId ||
+                                InvoiceTypeCorrectionPolicy.RequireMatchingFields(row.Plan.Host, latest.Host);
+                                InvoiceTypeCorrectionPolicy.RequireCurrentReplacement(row.Plan, latest.ReplacementSource);
+                                if (row.Plan.OriginalAttemptId != latest.OriginalAttemptId ||
                                     row.Plan.DirectCancellation != latest.DirectCancellation || row.Plan.CreditSeries != latest.CreditSeries)
                                     throw new InvalidOperationException("Τα στοιχεία άλλαξαν μετά τον έλεγχο. Εκτελέστε νέο έλεγχο παραστατικών.");
                             }
@@ -318,7 +314,7 @@ namespace ASFuelControl.Windows.Threads
                 {
                     if (pause()) break;
                     RequireInvoiceTypeCorrectionAdmin();
-                    var plan = JsonConvert.DeserializeObject<InvoiceTypeCorrectionPlan>(record.PlanJson);
+                    var plan = InvoiceTypeCorrectionPlan.FromJson(record.PlanJson);
                     report(plan.OriginalDescription + ": επεξεργασία...");
                     using (var lease = sql.Value.EnterInvoice(record.OriginalInvoiceId))
                     {
@@ -492,8 +488,8 @@ namespace ASFuelControl.Windows.Threads
             InvoiceTypeCorrectionPlan plan)
         {
             var store = new SqlInvoiceTypeCorrectionStore(sql.Value);
-            if (!SqlHeatingCorrectionStore.SameHost(plan.Host, store.ReadHost(plan.OriginalId)))
-                throw new InvalidOperationException("Τα αποθηκευμένα στοιχεία του αρχικού παραστατικού άλλαξαν. Δεν στάλθηκε ακύρωση MARK ή διορθωτικό παραστατικό.");
+            var currentHost = store.ReadHost(plan.OriginalId);
+            InvoiceTypeCorrectionPolicy.RequireMatchingFields(plan.Host, currentHost);
 
             using (var db = new Data.DatabaseModel(Properties.Settings.Default.DBConnection))
             {
@@ -506,13 +502,7 @@ namespace ASFuelControl.Windows.Threads
                 mapping.Environment = plan.Original.Provider.TestMode
                     ? FiscalEnvironment.Test : FiscalEnvironment.Production;
                 var current = new HostInvoiceMapper().MapForTypeCorrection(invoice, mapping);
-                var builder = new InvoiceBuilder(new InvoiceTypeResolver());
-                if (builder.Build(current).InvoiceHeader.InvoiceType != "1.1")
-                    throw new InvalidOperationException("Με τις τρέχουσες ρυθμίσεις το αρχικό παραστατικό δεν επιλύεται πλέον ως 1.1.");
-                current.Invoice.InvoiceSeries.InvoiceType.IsRetail = true;
-                if (JsonConvert.SerializeObject(builder.Build(current)) !=
-                    JsonConvert.SerializeObject(builder.Build(plan.Original.Invoice)))
-                    throw new InvalidOperationException("Τα στοιχεία του αρχικού παραστατικού ή του συναλλασσόμενου άλλαξαν μετά τον έλεγχο. Δεν στάλθηκε ακύρωση MARK ή διορθωτικό παραστατικό.");
+                InvoiceTypeCorrectionPolicy.RequireCurrentReplacement(plan, current);
             }
             ValidateMyDieselTypeCorrection(plan.Original, plan.OriginalId, plan.OriginalMark, true);
         }

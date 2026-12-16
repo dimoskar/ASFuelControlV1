@@ -81,13 +81,18 @@ namespace ASFuelControl.Invoicing
             using (var lease = database.EnterInvoice(invoiceId))
             {
                 var previous = Latest(lease);
+                if (IsLegacyITimologiaExternalIdConflict(previous))
+                {
+                    // Recover using the saved destination, even if the configured route changed.
+                    return Recover(lease, invoiceId, previous);
+                }
                 bool retryable = previous != null && (previous.State == "Rejected" || previous.State == "RetryAuthorized");
                 if (previous != null && !retryable)
                 {
                     if (previous.State == "ReconciliationRequired")
                     {
                         var reconciliationRequired = Error(
-                            "Η ΑΑΔΕ έχει ήδη καταχωρίσει το παραστατικό. Δεν έγινε νέα αποστολή ή αυτόματη ανάκτηση. " +
+                            "Ο πάροχος ή η ΑΑΔΕ ανέφερε ότι το παραστατικό υπάρχει ήδη. " +
                             "Χρησιμοποιήστε «Ανάκτηση διαβίβασης» για νέο έλεγχο της υπάρχουσας καταχώρισης.");
                         return Result(previous, reconciliationRequired);
                     }
@@ -114,6 +119,25 @@ namespace ASFuelControl.Invoicing
                         ? "The operator-authorized resend must be continued explicitly."
                         : "The previous attempt was rejected. An explicit corrected retry is required."));
                 Require(route != null && source != null, "A route and host invoice source are required.");
+                var workflow = source as InvoiceWorkflowSnapshot;
+                bool previouslySigned = workflow?.SignedMyData != null && route.ProviderKey == InvoiceProviderCatalog.MyDataKey;
+                if (previouslySigned)
+                {
+                    var store = new SqlInvoiceWorkflowStore(database);
+                    byte[] bytes = store.Load(lease);
+                    Require(bytes != null, "Missing saved authorization for the signed invoice.");
+                    string json = Encoding.UTF8.GetString(bytes);
+                    var approved = JsonConvert.DeserializeObject<InvoiceWorkflowSnapshot>(json);
+                    Require(approved.SignedMyData != null && approved.SignedMyData.AdministratorId != Guid.Empty &&
+                        approved.SignedMyData.AdministratorId == workflow.SignedMyData.AdministratorId &&
+                        SamtecFiscalSigner.ValidSignature(approved.SignedMyData.Signature) &&
+                        approved.SignedMyData.Signature == workflow.SignedMyData.Signature &&
+                        approved.Signing?.AttemptId == signingAttemptId && approved.InvoiceId == invoiceId,
+                        "The invoice's approved fiscal signature must match the saved workflow.");
+                    // Send the approved invoice and enforce its pinned destination in Prepare.
+                    source = approved;
+                    workflow = approved;
+                }
                 // These stages are integrated in steps 6-8. Do not bypass an old/unknown
                 // payment, signature, cancellation or print by switching the invoice provider.
                 var signs = history.Load(lease, FiscalJournalFamily.Signing);
@@ -132,9 +156,10 @@ namespace ASFuelControl.Invoicing
                     Require(signs.Count == 0 || rejectedSigningOnly,
                         "An unresolved or applied fiscal signature requires the composed workflow.");
                 }
-                foreach (var family in new[] { FiscalJournalFamily.Cancellation, FiscalJournalFamily.Print })
-                    Require(history.Load(lease, family).Count == 0,
-                        "Existing " + family + " history requires the complete fiscal workflow before submission.");
+                Require(history.Load(lease, FiscalJournalFamily.Cancellation).Count == 0, "Existing Cancellation history requires reconciliation.");
+                var prints = history.Load(lease, FiscalJournalFamily.Print);
+                Require(prints.Count == 0 || previouslySigned && signingAttemptId.HasValue && prints.All(p => p.OriginalAttemptId == signingAttemptId),
+                    "Existing Print history requires the complete fiscal workflow before submission.");
                 var request = source.Prepare(invoiceId, route);
                 Require(request?.Invoice != null && request.Invoice.InvoiceId == invoiceId && request.RequireIssuedIdentity,
                     "The host returned a different or unissued invoice.");
@@ -143,14 +168,13 @@ namespace ASFuelControl.Invoicing
                 var model = new InvoiceBuilder(new InvoiceTypeResolver()).Build(request);
                 Require(model.Issuer.Branch == route.IssuerBranch, "The invoice branch does not match the selected route.");
                 bool pos = (model.PaymentMethods ?? new PaymentMethod[0]).Any(p => (int)p.Type == 7 || (int)p.Type == 8);
-                var workflow = source as InvoiceWorkflowSnapshot;
                 bool authorizedResend = IsAuthorizedResend(
                     workflow, previous, route);
                 var previousProviderSessions = history.Load(lease,FiscalJournalFamily.ProviderSession);
                 bool supersededProviderSession = workflow?.PaymentMethodChanges?.Count > 0 &&
                     previousProviderSessions.Count > 0 && previousProviderSessions.All(item =>
                         item.Operation == "SignPayment" && (item.State == "Rejected" ||
-                            item.State == "Cancelled" || item.State == "Expired"));
+                            item.State == "Cancelled" || item.State == "Expired" || item.State == ProviderPaymentAttemptStates.Superseded));
                 Require(previousProviderSessions.Count == 0 || supersededProviderSession ||
                     authorizedResend,
                     "Existing ProviderSession history requires the complete fiscal workflow before submission.");
@@ -158,7 +182,7 @@ namespace ASFuelControl.Invoicing
                 bool supersededTerminalPayment = !pos && workflow?.Payment == null &&
                     workflow?.PaymentMethodChanges?.Count > 0 && previousPayments.Count > 0 &&
                     previousPayments.All(item => item.Operation == "Payment" &&
-                        (item.State == "Declined" || item.State == "Failed"));
+                        (item.State == "Declined" || item.State == "Failed" || item.State == ProviderPaymentAttemptStates.Superseded));
                 bool approvedPreviousPayment = previousPayments.Count > 0 &&
                     previousPayments.All(item => item.Operation == "Payment" &&
                         (item.State == "Approved" || item.State == "Invoiced"));
@@ -167,7 +191,7 @@ namespace ASFuelControl.Invoicing
                     "Existing payment history requires the complete fiscal workflow before submission.");
                 bool integratedSamtecPos = pos && signingAttemptId.HasValue &&
                     workflow?.Signing?.Scope?.SignerKey == SamtecFiscalSigner.Key;
-                Require(!pos || integratedSamtecPos || authorizedResend &&
+                Require(!pos || integratedSamtecPos || previouslySigned || authorizedResend &&
                     approvedPreviousPayment,
                     "Card/IRIS issuance requires a configured payment workflow or a completed integrated Samtec transaction; no submission was attempted.");
                 // Validate all channel-specific limitations before authentication or durable dispatch.
@@ -425,7 +449,7 @@ namespace ASFuelControl.Invoicing
             if (saved.State == "RetryAuthorized") return Result(saved, Error(
                 "Η επανάληψη διαβίβασης έχει εγκριθεί από τον χειριστή. Επιλέξτε «Επανάληψη διαβίβασης» για να συνεχίσετε."));
             bool legacyMyDataError228 = IsLegacyMyDataError228(saved);
-            if (saved.State == "Rejected" && !legacyMyDataError228) return Result(saved, Error(
+            if (saved.State == "Rejected" && !legacyMyDataError228 && !IsLegacyITimologiaExternalIdConflict(saved)) return Result(saved, Error(
                 "Η προηγούμενη προσπάθεια απορρίφθηκε. Η ανάκτηση κατάστασης δεν κάνει νέα αποστολή. " +
                 "Επιλέξτε «Επανάληψη διαβίβασης» για νέα προσπάθεια με το διορθωμένο αίτημα."));
             var route = context["Route"].ToObject<ProviderRoute>();
@@ -667,6 +691,17 @@ namespace ASFuelControl.Invoicing
                     StringComparison.Ordinal) &&
                 change.TestMode == route.TestMode;
         }
+        public static bool IsLegacyITimologiaExternalIdConflict(FiscalAttemptEvidence saved)
+        {
+            if (saved?.State != "Rejected" || saved.Family != "Submission" ||
+                saved.Scope?.StartsWith(InvoiceProviderCatalog.ITimologiaKey + "|", StringComparison.Ordinal) != true)
+            {
+                return false;
+            }
+            var attempt = JsonConvert.DeserializeObject<ITimologiaSubmissionAttempt>(saved.SnapshotJson);
+            return attempt != null && ITimologiaSubmissionAttempt.IsExternalIdTaken(attempt.StatusCode, attempt.ResponseJson);
+        }
+
         public static bool IsLegacyMyDataError228(
             FiscalAttemptEvidence saved)
         {

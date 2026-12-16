@@ -11,13 +11,16 @@
     <Reference Include="System.Core" />
     <Reference Include="System.Data" />
     <ProjectReference Include="..\..\ASFuelControl.Common\ASFuelControl.Common.csproj"><Name>ASFuelControl.Common</Name></ProjectReference>
+    <ProjectReference Include="..\..\ASFuelControl.VirtualDevices\ASFuelControl.VirtualDevices.csproj"><Name>ASFuelControl.VirtualDevices</Name></ProjectReference>
     <Compile Include="..\..\ASFuelControl.DartMithra\Protocol.cs" />
     <Compile Include="..\..\ASFuelControl.DartMithra\Commands.cs" />
     <Compile Include="..\..\ASFuelControl.DartMithra\DeliveryClose.cs" />
     <Compile Include="..\..\ASFuelControl.Data\Implementation\PendingDeliveryStore.cs" />
+    <Compile Include="..\..\ASFuelControl.Data\Implementation\DispenserSaleGuard.cs" />
     <ProjectReference Include="..\..\ASFuelControl.DartFalcon\ASFuelControl.DartFalcon.csproj"><Name>ASFuelControl.DartFalcon</Name></ProjectReference>
     <ProjectReference Include="..\..\ASFuelControl.Teosis\ASFuelControl.Teosis.csproj"><Name>ASFuelControl.Teosis</Name></ProjectReference>
     <Compile Include="SharedCloseTests.cs" />
+    <Compile Include="..\..\ASFuelControl.Windows\Threads\NozzleSalePersistenceCoordinator.cs" />
     <Compile Include="..\..\ASFuelControl.NuovoPignone\VolumeTotalizerReply.cs" />
     <Compile Include="NuovoPignoneMeterTests.cs" />
     <Compile Include="Program.cs" />

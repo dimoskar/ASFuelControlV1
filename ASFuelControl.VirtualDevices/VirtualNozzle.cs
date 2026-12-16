@@ -75,6 +75,13 @@ namespace ASFuelControl.VirtualDevices
             set;
             get;
         }
+        private volatile bool savingInvalidSale;
+        public bool SavingInvalidSale
+        {
+            get { return savingInvalidSale; }
+            set { savingInvalidSale = value; }
+        }
+
         public int NozzleIndex
         {
             set;

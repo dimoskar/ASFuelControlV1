@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using Exedron.Invoicing.Core;
+using Exedron.Invoicing.Adapters.Samtec;
 using ASFuelControl.Invoicing.Persistence;
 
 namespace ASFuelControl.Invoicing
@@ -13,12 +14,42 @@ namespace ASFuelControl.Invoicing
     public sealed class FiscalSigningService
     {
         private readonly FiscalSigningCoordinator coordinator;
+        private readonly SqlFiscalSigningStore signingStore;
         private readonly SqlFiscalHistoryStore history;
         public FiscalSigningService(SqlFiscalDatabase database, Func<FiscalSigningScope, IFiscalSigner> resolve)
         {
-            coordinator = new FiscalSigningCoordinator(new SqlFiscalSigningStore(database), resolve);
+            signingStore = new SqlFiscalSigningStore(database);
+            coordinator = new FiscalSigningCoordinator(signingStore, resolve);
             history = new SqlFiscalHistoryStore(database);
         }
+        public FiscalSigningAttempt ConfirmSamtecUnsigned(FiscalDocumentReference document, Guid attemptId,
+            long expectedRevision, string operatorName, string reference)
+        {
+            using (var lease = signingStore.Acquire(document))
+            {
+                var attempts = signingStore.Load(lease);
+                var last = attempts.LastOrDefault();
+                if (document.Kind != FiscalDocumentKind.Invoice || last?.Request.AttemptId != attemptId ||
+                    last.Revision != expectedRevision || last.State != FiscalSigningState.Unknown ||
+                    last.Request.Scope.SignerKey != SamtecFiscalSigner.Key)
+                {
+                    throw new InvalidOperationException("Η προσπάθεια σήμανσης άλλαξε. Ανανεώστε την κατάσταση.");
+                }
+                var recovered = coordinator.Recover(document);
+                if (recovered.State != FiscalSigningState.Unknown)
+                {
+                    return recovered;
+                }
+                var result = SamtecFiscalSigner.RecordConfirmedUnsigned(last.Request, operatorName, reference);
+                var now = DateTime.UtcNow;
+                if (now < last.UpdatedUtc) now = last.UpdatedUtc;
+                var updated = new FiscalSigningAttempt(last.Request, FiscalSigningState.Rejected,
+                    last.Revision + 1, last.CreatedUtc, now, result);
+                signingStore.Save(lease, last.Revision, updated);
+                return updated;
+            }
+        }
+
         public FiscalSigningAttempt Sign(FiscalDocumentReference document, FiscalSigningScope scope, IFiscalSigningSource source,
             bool retryDefinitiveFailure = false,
             Guid? releasedSubmissionAttemptId = null,

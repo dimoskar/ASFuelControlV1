@@ -121,14 +121,7 @@ namespace ASFuelControl.EMR3
                                 {
                                     if (nz.QueryTotals)
                                     {
-                                        if (this.GetTotals(nz))
-                                        {
-                                            fp.Initialized = true;
-                                            if (this.TotalsRecieved != null)
-                                            {
-                                                this.TotalsRecieved(this, new Common.TotalsEventArgs(fp, nz.Index, nz.TotalVolume, nz.TotalPrice));
-                                            }
-                                        }
+                                        PollTotals(nz);
                                     }
                                 }
                                 continue;
@@ -166,39 +159,7 @@ namespace ASFuelControl.EMR3
                             }
                             #endregion
 
-                            Common.Enumerators.FuelPointStatusEnum oldStatus = fp.Status;
-
-                            this.GetStatus(fp);
-
-
-                            if (oldStatus != fp.Status && this.DispenserStatusChanged != null)
-                            {
-
-                                Common.FuelPointValues values = new Common.FuelPointValues();
-
-                                int currentNozzle = (int)fp.GetExtendedProperty("CurrentNozzle", -1);
-
-                                if (fp.Status != Common.Enumerators.FuelPointStatusEnum.Idle && fp.Status != Common.Enumerators.FuelPointStatusEnum.Offline)
-                                {
-                                    fp.ActiveNozzleIndex = (int)fp.GetExtendedProperty("CurrentNozzle");
-                                    values.ActiveNozzle = currentNozzle;
-                                }
-                                else
-                                {
-                                    fp.ActiveNozzleIndex = -1;
-                                    values.ActiveNozzle = -1;
-                                }
-                                values.Status = fp.Status;
-
-                                this.DispenserStatusChanged(this, new Common.FuelPointValuesArgs()
-                                {
-
-                                    CurrentFuelPoint = fp,
-                                    CurrentNozzleId = values.ActiveNozzle + 1,
-                                    Values = values
-
-                                });
-                            }
+                            PollStatus(fp);
                             if (fp.Status == Common.Enumerators.FuelPointStatusEnum.Work)
                             {
                                 fp.SetExtendedProperty("iNeedDisplay", true);
@@ -266,27 +227,60 @@ namespace ASFuelControl.EMR3
 
             return buffer;
         }
-        int extendedProperty;
+        internal void PollTotals(Nozzle nozzle)
+        {
+            if (!GetTotals(nozzle))
+            {
+                return;
+            }
+            FuelPoint pump = nozzle.ParentFuelPoint;
+            pump.Initialized = true;
+            var reading = new TotalsEventArgs(pump, nozzle.Index, nozzle.TotalVolume, nozzle.TotalPrice);
+            TotalsRecieved?.Invoke(this, reading);
+        }
+
+        internal void PollStatus(FuelPoint pump)
+        {
+            FuelPointStatusEnum previous = pump.Status;
+            GetStatus(pump);
+            if (pump.Status == previous)
+            {
+                return;
+            }
+            // Each EMR head reports one nozzle. Bind it before publishing Work so
+            // the shared journal captures this head's last totalizer as the opening.
+            bool idle = pump.Status == FuelPointStatusEnum.Idle || pump.Status == FuelPointStatusEnum.Offline;
+            pump.ActiveNozzleIndex = idle ? -1 : (int)pump.GetExtendedProperty("CurrentNozzle", -1);
+            var values = new FuelPointValues { ActiveNozzle = pump.ActiveNozzleIndex, Status = pump.Status };
+            var change = new FuelPointValuesArgs { CurrentFuelPoint = pump, CurrentNozzleId = values.ActiveNozzle + 1, Values = values };
+            DispenserStatusChanged?.Invoke(this, change);
+        }
 
         public void GetStatus(Common.FuelPoint fp)
         {
-            int waiting = 0;
             byte[] buffer = this.CreateCommand2("T", fp.Address, 3);
-            this.serialPort.DiscardInBuffer();
-            this.serialPort.DiscardOutBuffer();
-            this.serialPort.Write(buffer, 0, buffer.Length);
-            if (System.IO.File.Exists("EMR3.log"))
+            byte[] response = ExchangeReading(fp, buffer, 9, 300, 20, "EVALSTATUS");
+            this.evaluateStatus(fp, response);
+        }
+        internal virtual byte[] ExchangeReading(FuelPoint pump, byte[] command, int length, int timeout, int interval, string operation)
+        {
+            serialPort.DiscardInBuffer();
+            serialPort.DiscardOutBuffer();
+            serialPort.Write(command, 0, command.Length);
+            if (File.Exists("EMR3.log"))
             {
-                System.IO.File.AppendAllText("EMR3.log", "EVALSTATUS\t" + DateTime.Now.ToString("dd-MM HH:mm:ss.fff") + "\t TX: " + BitConverter.ToString(buffer) + "\r\t FPSTATUS: " + fp.Status.ToString() + "\r\n");
+                string bytes = BitConverter.ToString(command);
+                string message = string.Format("{0}\t{1:dd-MM HH:mm:ss.fff}\t TX: {2}\t FPSTATUS: {3}\r\n", operation, DateTime.Now, bytes, pump.Status);
+                File.AppendAllText("EMR3.log", message);
             }
-            while (this.serialPort.BytesToRead < 10 && waiting < 300)
+            for (int waited = 0; serialPort.BytesToRead < length && waited < timeout; waited += interval)
             {
-                System.Threading.Thread.Sleep(20);
-                waiting += 20;
+                System.Threading.Thread.Sleep(interval);
             }
             byte[] response = new byte[serialPort.BytesToRead];
-            serialPort.Read(response, 0, response.Length);
-            this.evaluateStatus(fp, response);
+            int count = serialPort.Read(response, 0, response.Length);
+            Array.Resize(ref response, count);
+            return response;
         }
         private void evaluateStatus(Common.FuelPoint fp, byte[] response)
         {
@@ -346,16 +340,13 @@ namespace ASFuelControl.EMR3
 
             if (response.Length == 9 && response[6] == 0x04 && fp.Status == FuelPointStatusEnum.Idle)
             {
-                this.extendedProperty = 0;
                 newStatus = FuelPointStatusEnum.Nozzle;
-                fp.SetExtendedProperty("CurrentNozzle", this.extendedProperty);
+                fp.SetExtendedProperty("CurrentNozzle", 0);
             }
-            if (response.Length == 9 && response[6] == 0x86 && fp.Status == FuelPointStatusEnum.Nozzle)
+            if (response.Length == 9 && (response[6] == 0x86 || response[6] == 0x06) &&
+                (oldStatus == FuelPointStatusEnum.Idle || oldStatus == FuelPointStatusEnum.Offline || oldStatus == FuelPointStatusEnum.Nozzle))
             {
-                newStatus = FuelPointStatusEnum.Work;
-            }
-            if (response.Length == 9 && response[6] == 0x06 && fp.Status == FuelPointStatusEnum.Nozzle)
-            {
+                fp.SetExtendedProperty("CurrentNozzle", 0);
                 newStatus = FuelPointStatusEnum.Work;
             }
 
@@ -375,22 +366,12 @@ namespace ASFuelControl.EMR3
         {
             try
             {
-                int waiting = 0;
                 byte[] buffer = this.CreateCommand("G", nozzle.ParentFuelPoint.Address, "K");
-                this.serialPort.DiscardInBuffer();
-                this.serialPort.DiscardOutBuffer();
-                this.serialPort.Write(buffer, 0, 7);
-                if (System.IO.File.Exists("EMR3.log"))
+                byte[] responsed = ExchangeReading(nozzle.ParentFuelPoint, buffer, 18, 300, 20, "GET DISPLAY");
+                if (responsed.Length < 13)
                 {
-                    System.IO.File.AppendAllText("EMR3.log", "GET DISPLAY\t" + DateTime.Now.ToString("dd-MM HH:mm:ss.fff") + "\t TX: " + BitConverter.ToString(buffer) + "\t FPSTATUS: " + nozzle.ParentFuelPoint.Status.ToString() + "\r\n");
+                    return nozzle;
                 }
-                while (this.serialPort.BytesToRead < 18 && waiting < 300)
-                {
-                    System.Threading.Thread.Sleep(20);
-                    waiting += 20;
-                }
-                byte[] responsed = new byte[serialPort.BytesToRead];
-                this.serialPort.Read(responsed, 0, responsed.Length);
                 decimal volume = this.Hex64toDecimal(responsed.Skip(5).Take(8).Reverse().ToArray());
 
                 if (System.IO.File.Exists("EMR3.log"))
@@ -440,22 +421,12 @@ namespace ASFuelControl.EMR3
         {
             try
             {
-                int waiting = 0;
                 byte[] buffer = this.CreateCommand("G", nozzle.ParentFuelPoint.Address, "l");
-                this.serialPort.DiscardInBuffer();
-                this.serialPort.DiscardOutBuffer();
-                this.serialPort.Write(buffer, 0, buffer.Length);
-                if (System.IO.File.Exists("EMR3.log"))
+                byte[] response = ExchangeReading(nozzle.ParentFuelPoint, buffer, 20, 750, 50, "GET TOTALS");
+                if (response.Length < 14)
                 {
-                    System.IO.File.AppendAllText("EMR3.log", "GET TOTALS\t" + DateTime.Now.ToString("dd-MM HH:mm:ss.fff") + "\t TX: " + BitConverter.ToString(buffer) + "\t FPSTATUS: " + nozzle.ParentFuelPoint.Status.ToString() + "\r\n");
+                    return false;
                 }
-                while (this.serialPort.BytesToRead < 20 && waiting < 300)
-                {
-                    System.Threading.Thread.Sleep(50);
-                    waiting += 20;
-                }
-                byte[] response = new byte[serialPort.BytesToRead];
-                this.serialPort.Read(response, 0, this.serialPort.BytesToRead);
                 return evalTotals(nozzle, response);
             }
             catch

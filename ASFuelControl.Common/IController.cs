@@ -80,7 +80,13 @@ namespace ASFuelControl.Common
         Available,
         Checking,
         MeterUnavailable,
-        WaitingForSaleSave
+        WaitingForSaleSave,
+        WaitingForSaleReview
+    }
+
+    public interface INozzleReviewAuthorization
+    {
+        void SetNozzleReviewCheck(int channel, int address, Func<int, bool> blocked);
     }
 
     public interface IDeliveryAuthorization

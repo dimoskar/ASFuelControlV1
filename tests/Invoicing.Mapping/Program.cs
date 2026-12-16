@@ -596,6 +596,7 @@ internal static class Program
             Equal(null,request.SaleCorrelations);
             Equal(null,Mapper.Build(i,c).InvoiceHeader.CorrelatedInvoices);
         });
+        Run("full VAT-exempt wholesale credit retains its gross and source MARK in the prepared myDATA payload", ExemptWholesaleCredit);
         Run("special cancellation 215 is a new correlated wholesale credit document", () => {
             var c = Context();
             var i = Invoice(new Fixture { OfficialCode = 215, ParentMark = 900215 },c);
@@ -786,8 +787,13 @@ internal static class Program
             var tim = JObject.Parse(factory.CreatePayloadMapper(InvoiceProviderCatalog.ITimologiaKey).Serialize(m,i.InvoiceId));
             Equal("9.3",(string)tim["invoice_header"]["invoice_type"]);
             Equal(8,(int)tim["invoice_header"]["move_purpose"]);
+            Equal(null,tim["invoice_header"]["is_delivery_note"]);
             Equal(null,tim["invoice_header"]["currency"]);
             Equal("000000000",(string)tim["counterpart"]["vat_number"]);
+            Equal("Issuer Road",(string)tim["issuer"]["address"]["street"]);
+            Equal("10000",(string)tim["issuer"]["address"]["postal_code"]);
+            Equal("Customer Road",(string)tim["counterpart"]["address"]["street"]);
+            Equal("20000",(string)tim["counterpart"]["address"]["postal_code"]);
 
             var ilyda = JObject.Parse(factory.CreatePayloadMapper(InvoiceProviderCatalog.DirectIlydaKey).Serialize(m,i.InvoiceId));
             Equal(null,ilyda["invoiceCurrencyCode"]);
@@ -860,6 +866,31 @@ internal static class Program
         Company = new CompanySettings { CompanyTaxId = "000000000", CompanyBranch = "0", CompanyName = "SYNTHETIC ISSUER", CompanyEmail = "issuer@example.invalid", CompanyAddress = "Issuer Road 10", CompanyCity = "Test City", CompanyZipCode = "10000" },
         Countries = new[] { new CountryInput { CountryCode = "GR", IsEu = true }, new CountryInput { CountryCode = "BG", IsEu = true }, new CountryInput { CountryCode = "DE", IsEu = true }, new CountryInput { CountryCode = "US", IsEu = false } }
     };
+    static void ExemptWholesaleCredit()
+    {
+        var context = Context();
+        context.WholesaleCodes.Add(169);
+        var fixture = new Fixture { OfficialCode = 169, Credit = true, ParentMark = 900059, Gross = 155.69m, Vat = 0, Rate = 0, VatExemption = true };
+        var invoice = Invoice(fixture, context);
+        var parent = invoice.ParentInvoiceRelations.Single().ParentInvoice;
+        parent.InvoiceType.OfficialEnumerator = 100;
+        var line = invoice.InvoiceLines.Single();
+        line.Volume = 120m;
+        line.UnitPrice = line.UnitPriceRetail = line.UnitPriceWhole = 1.62800m;
+        Discount(invoice, 39.67m, 39.67m);
+        invoice.DiscountAmountRetail = line.DiscountAmountRetail = 39.67m;
+        var model = Mapper.Build(invoice, context);
+        Equal(155.69m, model.InvoiceSummary.TotalGrossValue);
+        Equal(155.69m, model.InvoiceSummary.TotalNetValue);
+        var resolver = new InvoiceTypeResolver();
+        var adapters = new InvoiceAdapterFactory(resolver);
+        var myData = adapters.CreatePayloadMapper("myDATA");
+        var xml = myData.Serialize(model, invoice.InvoiceId);
+        var payload = XDocument.Parse(xml);
+        var mark = payload.Descendants().Single(element => element.Name.LocalName == "correlatedInvoices").Value;
+        Equal("900059", mark);
+    }
+
     static void SelfSupply()
     {
         var fixture = new Fixture { OfficialCode = 178, SameVat = true };

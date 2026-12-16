@@ -49,7 +49,13 @@ namespace Exedron.Invoicing.Adapters
                     throw new InvalidOperationException("Ilyda: Το ενσωματωμένο myDATA XML δεν περιέχει fuelInvoice=true.");
                 fuel.AddAfterSelf(new XElement(ns + "specialInvoiceCategory", specialCategory.Value));
             }
-            if (specialCategory == 11)
+            if (specialCategory == 11 && !isDeliveryNote)
+            {
+                xmlHeader.Elements(ns + "movePurpose").Remove();
+                xmlHeader.Elements(ns + "otherDeliveryNoteHeader").Remove();
+                xmlHeader.Elements(ns + "isDeliveryNote").Remove();
+            }
+            if (specialCategory == 11 && isDeliveryNote)
             {
                 var purpose = xmlHeader.Element(ns + "movePurpose");
                 if (purpose == null)

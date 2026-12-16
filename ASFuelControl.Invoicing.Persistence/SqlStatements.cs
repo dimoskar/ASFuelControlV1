@@ -5,6 +5,22 @@ namespace ASFuelControl.Invoicing.Persistence
     internal static class SqlStatements
     {
         internal const string ReadWorkflow = "SELECT Payload,PayloadSha256 FROM dbo.FiscalInvoiceWorkflow WHERE InvoiceId=@id;";
+        internal const string AttachSignedMyData = @"
+IF EXISTS(SELECT 1 FROM dbo.FiscalAttempt WHERE DocumentKind=1 AND DocumentId=@id AND Family NOT IN ('Signing','Print'))
+   OR EXISTS(SELECT 1 FROM dbo.MyDataInvoice WITH (UPDLOCK,HOLDLOCK) WHERE InvoiceId=@id)
+BEGIN RAISERROR('Existing fiscal transmission history requires reconciliation.',16,1); RETURN; END;
+IF @expectedHash IS NULL
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM dbo.Invoice WITH (UPDLOCK,HOLDLOCK)
+        WHERE InvoiceId=@id AND Number>0 AND InvoiceSignature=@signature)
+    BEGIN RAISERROR('The original fiscal signature changed. Reload the invoice.',16,1); RETURN; END;
+    INSERT dbo.FiscalInvoiceWorkflow(InvoiceId,Payload,PayloadSha256,CreatedUtc,FencingToken)
+    VALUES(@id,@payload,@hash,@now,@token);
+    RETURN;
+END;
+UPDATE dbo.FiscalInvoiceWorkflow SET Payload=@payload,PayloadSha256=@hash,FencingToken=@token
+WHERE InvoiceId=@id AND Payload=@expected AND PayloadSha256=@expectedHash;
+IF @@ROWCOUNT<>1 BEGIN RAISERROR('The signed workflow changed. Reload the invoice.',16,1); RETURN; END;";
         internal const string InsertWorkflow = "INSERT dbo.FiscalInvoiceWorkflow(InvoiceId,Payload,PayloadSha256,CreatedUtc,FencingToken) VALUES(@id,@payload,@hash,@now,@token);";
         internal const string ReplaceWorkflowAfterMyDieselDetachment = @"
 UPDATE dbo.FiscalInvoiceWorkflow SET Payload=@payload,PayloadSha256=@hash,FencingToken=@token
@@ -82,15 +98,20 @@ IF NOT EXISTS(SELECT 1 FROM dbo.Invoice WITH (UPDLOCK,HOLDLOCK) WHERE InvoiceId=
 BEGIN RAISERROR('The numbered invoice is no longer eligible for a payment-method change.',16,1); RETURN; END;
 IF EXISTS(SELECT 1 FROM dbo.MyDataInvoice WHERE InvoiceId=@id AND ISNULL(Mark,0)>0)
 BEGIN RAISERROR('An invoice with a MARK cannot change payment method.',16,1); RETURN; END;
+IF (SELECT TOP (1) r.State FROM dbo.FiscalAttempt a
+    JOIN dbo.FiscalAttemptRevision r ON r.AttemptId=a.AttemptId AND r.Revision=a.CurrentRevision
+    WHERE a.DocumentKind=1 AND a.DocumentId=@id AND a.Family='Payment'
+    ORDER BY a.AttemptSequence DESC) IN ('Failed','Declined')
+BEGIN RAISERROR('Confirm the POS payment-method change before continuing.',16,1); RETURN; END;
 IF EXISTS(
     SELECT 1 FROM dbo.FiscalAttempt a
     JOIN dbo.FiscalAttemptRevision r ON r.AttemptId=a.AttemptId AND r.Revision=a.CurrentRevision
     WHERE a.DocumentKind=1 AND a.DocumentId=@id AND (
         (a.Family='Signing' AND r.State NOT IN ('Prepared','Rejected','FailedBeforeDispatch')) OR
         (a.Family='Submission' AND r.State<>'Rejected') OR
-        (a.Family='ProviderSession' AND r.State NOT IN ('Rejected','Cancelled','Expired')) OR
+        (a.Family='ProviderSession' AND r.State NOT IN ('Rejected','Cancelled','Expired','Superseded')) OR
         (a.Family='Payment' AND NOT (
-            (a.Operation='Payment' AND r.State IN ('Declined','Failed','Voided')) OR
+            (a.Operation='Payment' AND r.State IN ('Declined','Failed','Voided','Superseded')) OR
             (a.Operation='Void' AND r.State='Accepted'))) OR
         a.Family NOT IN ('Signing','Submission','ProviderSession','Payment')))
 BEGIN RAISERROR('A completed or unresolved fiscal operation prevents changing payment method.',16,1); RETURN; END;
@@ -236,7 +257,7 @@ SELECT TOP (@maximum) a.DocumentId
 FROM dbo.FiscalAttempt a
 JOIN dbo.FiscalAttemptRevision r ON r.AttemptId=a.AttemptId AND r.Revision=a.CurrentRevision
 WHERE a.DocumentKind=1 AND a.Family='Signing' AND a.Operation='Sign'
-  AND a.PayloadFormat='samtec-sign-json/v1' AND a.BlocksNewAttempt=1
+  AND a.PayloadFormat IN ('samtec-sign-json/v1','samtec-fuel-summary/v1') AND a.BlocksNewAttempt=1
   AND r.State='Unknown' AND r.RecordedUtc<=@due
   AND r.SnapshotJson LIKE @diagnostic
 ORDER BY r.RecordedUtc,a.AttemptSequence;";
@@ -245,7 +266,7 @@ SELECT COUNT(*)
 FROM dbo.FiscalAttempt a
 JOIN dbo.FiscalAttemptRevision r ON r.AttemptId=a.AttemptId AND r.Revision=a.CurrentRevision
 WHERE a.DocumentKind=1 AND a.Family='Signing' AND a.Operation='Sign'
-  AND a.PayloadFormat='samtec-sign-json/v1' AND a.BlocksNewAttempt=1
+  AND a.PayloadFormat IN ('samtec-sign-json/v1','samtec-fuel-summary/v1') AND a.BlocksNewAttempt=1
   AND r.State='Unknown' AND r.RecordedUtc<=@due
   AND r.SnapshotJson LIKE @diagnostic;";
         internal const string UpdateProjection =

@@ -2088,10 +2088,13 @@ namespace ASFuelControl.Data
                 invoice.Printer = invoice.InvoiceType.Printer;
 
             decimal vatMult = 1 + vatValue / 100;
-            invoice.TotalAmount = decimal.Round(sale.TotalPrice, 2);
-            invoice.VatAmount = sale.TotalPrice - decimal.Round(invoice.TotalAmount.Value / vatMult, 2);
-            invoice.NettoAmount = sale.TotalPrice - invoice.VatAmount;
-            invoice.NettoAfterDiscount = sale.TotalPrice - invoice.VatAmount.Value;
+            decimal grossAmount = decimal.Round(sale.TotalPrice, 2);
+            decimal netAmount = decimal.Round(grossAmount / vatMult, 2);
+            decimal vatAmount = grossAmount - netAmount;
+            invoice.TotalAmount = grossAmount;
+            invoice.VatAmount = vatAmount;
+            invoice.NettoAmount = netAmount;
+            invoice.NettoAfterDiscount = netAmount;
             invoice.DiscountAmount = 0;
             //invoice.TotalAmount = 
 
@@ -2104,7 +2107,7 @@ namespace ASFuelControl.Data
             invoice.InvoiceLines.Add(invLine);
             invLine.SaleTransactionId = sale.SalesTransactionId;
             invLine.SalesTransaction = sale;
-            invLine.TotalPrice = decimal.Round(sale.TotalPrice, 2);
+            invLine.TotalPrice = grossAmount;
             invLine.FuelTypeId = lastNozzle.FuelTypeId;
             invLine.FuelType = lastNozzle.FuelType;
             invLine.UnitPrice = sale.UnitPrice;
@@ -2112,7 +2115,7 @@ namespace ASFuelControl.Data
             invLine.UnitPriceWhole = sale.UnitPrice / vatMult;
             invLine.Volume = sale.Volume;
             invLine.VolumeNormalized = sale.VolumeNormalized;
-            invLine.VatAmount = sale.TotalPrice - decimal.Round(invLine.TotalPrice / vatMult, 2);
+            invLine.VatAmount = vatAmount;
             invLine.VatPercentage = vatValue;
             
             sale.InvoiceLines.Add(invLine);
@@ -3384,7 +3387,8 @@ ELSE SELECT COUNT(*) FROM dbo.FiscalHeatingCorrection WHERE CreditInvoiceId=@id"
                     else
                     {
                         discountRetail = decimal.Round((discPercentage * decimal.Round(line.SalesTransaction.Volume * line.SalesTransaction.UnitPrice, 2)) / 100, 2);
-                        totalDiscounted = line.SalesTransaction.TotalPrice;
+                        // Meter sales keep three decimals; invoice lines and payments use cents.
+                        totalDiscounted = decimal.Round(line.SalesTransaction.TotalPrice, 2);
                         totalPreDiscount = totalDiscounted + discountRetail;
                     }
                 }

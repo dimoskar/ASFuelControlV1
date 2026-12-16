@@ -44,34 +44,103 @@ namespace ASFuelControl.VirtualDevices
         public VirtualFleetDispenser[] FleetDispensers { set; get; }
         
         public bool IsValid { set; get; }
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> reviewSales = new System.Collections.Concurrent.ConcurrentDictionary<Guid, bool>();
-        public bool HasInvalidSale { get { return !reviewSales.IsEmpty; } }
-        public Guid[] InvalidSales { get { return reviewSales.Keys.ToArray(); } }
-        public bool HasMissingReviewMeter()
+        private sealed class SaleReview
         {
-            return reviewSales.Any(pair => pair.Value);
+            public Guid SaleId;
+            public int NozzleNumber;
+            public bool MissingMeter;
         }
-        public void RegisterReviewSale(Guid id, bool missingMeter)
+
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, SaleReview> reviewSales = new System.Collections.Concurrent.ConcurrentDictionary<int, SaleReview>();
+        public bool HasInvalidSale { get { return !reviewSales.IsEmpty; } }
+        public Guid[] InvalidSales { get { return reviewSales.Values.Select(review => review.SaleId).ToArray(); } }
+
+        public bool HasNozzleReview(int nozzleNumber)
         {
-            reviewSales[id] = missingMeter;
+            return reviewSales.ContainsKey(nozzleNumber);
+        }
+
+        public void RegisterReviewSale(Guid id, int nozzleNumber, bool missingMeter)
+        {
+            reviewSales[nozzleNumber] = new SaleReview { SaleId = id, NozzleNumber = nozzleNumber, MissingMeter = missingMeter };
         }
 
         public void ResolveReviewSale(Guid id)
         {
-            bool missingMeter;
-            reviewSales.TryRemove(id, out missingMeter);
+            var items = (ICollection<KeyValuePair<int, SaleReview>>)reviewSales;
+            foreach (var item in reviewSales)
+            {
+                if (item.Value.SaleId == id)
+                    items.Remove(item);
+            }
+        }
+
+        public void ClearNozzleReview(int nozzleNumber)
+        {
+            SaleReview removed;
+            reviewSales.TryRemove(nozzleNumber, out removed);
+        }
+
+        private Common.DeliveryAuthorizationState ReviewState(int nozzleNumber)
+        {
+            bool waiting = false;
+            foreach (var review in reviewSales.Values)
+            {
+                if (nozzleNumber > 0 && review.NozzleNumber != nozzleNumber)
+                    continue;
+                if (review.MissingMeter)
+                    return Common.DeliveryAuthorizationState.MeterUnavailable;
+                waiting = true;
+            }
+            if (waiting)
+                return Common.DeliveryAuthorizationState.WaitingForSaleReview;
+            if (nozzles != null && nozzles.Any(n => (nozzleNumber == 0 || n.NozzleNumber == nozzleNumber) && n.SavingInvalidSale))
+                return Common.DeliveryAuthorizationState.WaitingForSaleSave;
+            return Common.DeliveryAuthorizationState.Available;
+        }
+
+        public bool BlocksNozzleAuthorization(int protocolPosition)
+        {
+            var ordered = Nozzles;
+            int nozzleNumber = protocolPosition > 0 && protocolPosition <= ordered.Length ? ordered[protocolPosition - 1].NozzleNumber : 0;
+            return ReviewState(nozzleNumber) != Common.DeliveryAuthorizationState.Available;
+        }
+
+        public VirtualNozzle GetProtocolNozzle(int position)
+        {
+            var ordered = Nozzles;
+            return position > 0 && position <= ordered.Length ? ordered[position - 1] : null;
+        }
+
+        public Dictionary<Guid, decimal> GetReportedMeters(decimal[] totals)
+        {
+            var readings = new Dictionary<Guid, decimal>();
+            if (totals == null)
+                return readings;
+            var ordered = Nozzles;
+            int count = Math.Min(ordered.Length, totals.Length);
+            for (int i = 0; i < count; i++)
+            {
+                if (totals[i] > 0)
+                    readings.Add(ordered[i].NozzleId, totals[i]);
+            }
+            return readings;
         }
 
         public Common.DeliveryAuthorizationState DeliveryAuthorization
         {
             get
             {
-                if (HasMissingReviewMeter())
-                    return Common.DeliveryAuthorizationState.MeterUnavailable;
+                var nozzle = ActiveNozzle;
+                int number = nozzle == null ? 0 : nozzle.NozzleNumber;
+                var review = ReviewState(number);
                 var authorization = Controller as Common.IDeliveryAuthorization;
                 if (authorization == null)
-                    return Common.DeliveryAuthorizationState.Available;
-                return authorization.GetDeliveryAuthorizationState(ChannelId, AddressId);
+                    return review;
+                var state = authorization.GetDeliveryAuthorizationState(ChannelId, AddressId);
+                if (state == Common.DeliveryAuthorizationState.MeterUnavailable || review == Common.DeliveryAuthorizationState.Available)
+                    return state;
+                return review;
             }
         }
         public bool Initialized { set; get; }

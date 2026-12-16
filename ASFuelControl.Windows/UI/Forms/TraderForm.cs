@@ -150,7 +150,14 @@ namespace ASFuelControl.Windows.UI.Forms
 
         private void SetExistingTraderMode(bool existingTrader)
         {
-            this.radTextBoxVAT.ReadOnly = existingTrader;
+            this.radTextBoxVAT.ReadOnly = existingTrader && !ViewModels.TraderDetailsViewModel.CanEditExistingVat();
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            bool existingTrader = this.traderViewModel.EntityState != ViewModels.EntityStateEnum.Added;
+            this.SetExistingTraderMode(existingTrader);
         }
 
         private void InitializeAadeLookup()
@@ -382,11 +389,13 @@ namespace ASFuelControl.Windows.UI.Forms
         private void btnSave_Click(object sender, EventArgs e)
         {
             var success = this.traderViewModel.Save(this.traderViewModel.TraderId);
-            if (!success)
+            if (success)
             {
-                string message = string.Join("\r\n", this.traderViewModel.Errors.Select(s => s.ErrorMessage));
-                RadMessageBox.Show(message, "Σφάλμα Αποθήκευσης", MessageBoxButtons.OK, RadMessageIcon.Exclamation);
+                this.SetExistingTraderMode(true);
+                return;
             }
+            string message = string.Join("\r\n", this.traderViewModel.Errors.Select(s => s.ErrorMessage));
+            RadMessageBox.Show(message, "Σφάλμα Αποθήκευσης", MessageBoxButtons.OK, RadMessageIcon.Exclamation);
         }
 
         private void radButton2_Click(object sender, EventArgs e)

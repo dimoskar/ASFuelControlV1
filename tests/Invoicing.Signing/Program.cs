@@ -45,6 +45,10 @@ internal static class Program
         new SamtecDeviceProfile(scope, new Uri("http://device.invalid:8080/"), "POS-TID"), transport));
     static void Tests()
     {
+        Test("Samtec summarizes multi-line fuel invoices and reconciles rounding on review", SamtecFuelSummary);
+        Test("operator reconciliation survives a prior Samtec parsing failure and permits a corrected retry", RecoverSamtecOperatorReconciliation);
+        Test("operator can record verified unsigned card and credit attempts through the application service", ConfirmSamtecUnsigned);
+        Test("existing type 173 alert receipt rounds the sale once for its lines, totals and legacy signing request", TestTotalizerAlertReceipt);
         foreach (var kind in new[] { FiscalDocumentKind.Invoice, FiscalDocumentKind.Balance, FiscalDocumentKind.TankFilling })
             Test(kind + " saves original bytes before HTTP and retains signature/QR without print mutations", () => {
                 var s = new Source(kind); var h = new Http(s.Document); var service = Service(h);
@@ -171,6 +175,7 @@ internal static class Program
             Equal(22.50m,decimal.Round((decimal)wire["ItemAmount"] *
                 (decimal)wire["SaleQty"],2));
         });
+        Test("Samtec prepares a full VAT-exempt credit at the issued discount", PrepareExemptCredit);
         Test("Samtec type 169 sends post-discount amounts through ItemAmount", () => {
             var s = new Source();
             s.Invoice.InvoiceType.OfficialEnumerator = 169;
@@ -874,6 +879,267 @@ internal static class Program
         public FiscalSigningResult Sign(FiscalSigningRequest r) { Signs++; throw new Exception("Recovery must not sign"); }
         public FiscalSigningResult Recover(FiscalSigningRequest r) { Lookups++; return FiscalSigningResult.Signed(r.AttemptId,"recovered",null,null,"verified lookup"); }
     }
+    private static void ConfirmSamtecUnsigned()
+    {
+        foreach (int paymentType in new[] { 0, 2 })
+        {
+            var source = new Source();
+            source.Invoice.PaymentType = paymentType;
+            var http = new Http(source.Document);
+            string acceptance = http.Raw;
+            http.Raw = "{}";
+            var service = Service(http);
+            var scope = Scope();
+            var unknown = service.Sign(source.Document, scope, source);
+            Equal(FiscalSigningState.Unknown, unknown.State);
+            Guid attemptId = unknown.Request.AttemptId;
+            void StaleConfirmation()
+            {
+                service.ConfirmSamtecUnsigned(source.Document, attemptId, unknown.Revision - 1, "operator", "device journal");
+            }
+            Throws(StaleConfirmation);
+            var confirmed = service.ConfirmSamtecUnsigned(source.Document, attemptId, unknown.Revision,
+                "operator", "Samtec journal & POS report");
+            Equal(FiscalSigningState.Rejected, confirmed.State);
+            Equal(paymentType == 2, confirmed.Result.Response.Contains("NoCharge"));
+            Equal(unknown.Revision + 1, confirmed.Revision);
+            var restarted = Service(http);
+            var recovered = restarted.Recover(source.Document);
+            Equal(confirmed.Revision, recovered.Revision);
+            Equal(1, http.Calls);
+            http.Raw = acceptance;
+            var signed = restarted.Sign(source.Document, scope, source, true);
+            Equal(FiscalSigningState.Signed, signed.State);
+            Equal(2, http.Calls);
+        }
+    }
+
+    private static void RecoverSamtecOperatorReconciliation()
+    {
+        const string operatorDiagnostic = "Operator evidence confirms Samtec did not sign and POS did not charge.";
+        const string parserDiagnostic = "The recorded device response remains unconfirmed: JsonReaderException";
+        var source = new Source();
+        source.Invoice.PaymentType = 2;
+        var scope = Scope();
+        var request = source.Prepare(source.Document, scope);
+        string response = "<ManualSamtecReconciliation InvoiceUID=\"" + source.Document.DocumentId +
+            "\" AttemptId=\"" + request.AttemptId + "\" RequestSha256=\"" + request.PayloadSha256 +
+            "\" RecordedBy=\"TestOperator\"><POS TerminalId=\"POS-TID\" AmountEUR=\"124.00\" Result=\"NoCharge\">" +
+            "<Reference>POS report</Reference></POS><Samtec Result=\"NotSigned\"><Reference>Device journal</Reference>" +
+            "</Samtec><CorrectedHostPaymentType>0</CorrectedHostPaymentType></ManualSamtecReconciliation>";
+        var store = new SqlFiscalSigningStore(database);
+        using (var lease = store.Acquire(source.Document))
+        {
+            var now = DateTime.UtcNow;
+            var prepared = store.Begin(lease, request, now);
+            var signing = new FiscalSigningAttempt(request, FiscalSigningState.Signing, 1, now, now);
+            store.Save(lease, prepared.Revision, signing);
+            var manualResult = FiscalSigningResult.Rejected(request.AttemptId, response, operatorDiagnostic);
+            var rejected = new FiscalSigningAttempt(request, FiscalSigningState.Rejected, 2, now, now, manualResult);
+            store.Save(lease, signing.Revision, rejected);
+            var parsedResult = FiscalSigningResult.Unknown(request.AttemptId, response, parserDiagnostic);
+            var misclassified = new FiscalSigningAttempt(request, FiscalSigningState.Unknown, 3, now, now, parsedResult);
+            store.Save(lease, rejected.Revision, misclassified);
+        }
+
+        var http = new Http(source.Document);
+        var endpoint = new Uri("http://device.invalid:8080/");
+        var profile = new SamtecDeviceProfile(scope, endpoint, source.EftPosTID);
+        using (var adapter = new SamtecFiscalSigner(profile, http))
+        {
+            string wrongHash = new string('0', 64);
+            string otherRequestEvidence = response.Replace(request.PayloadSha256, wrongHash);
+            var unrelatedEvidence = adapter.RecoverRecorded(request, otherRequestEvidence, operatorDiagnostic);
+            Equal(FiscalSigningState.Unknown, unrelatedEvidence.State);
+        }
+
+        var service = Service(http);
+        var recovered = service.Recover(source.Document);
+        Equal(FiscalSigningState.Rejected, recovered.State);
+        Equal(request.AttemptId, recovered.Request.AttemptId);
+        Equal(4L, recovered.Revision);
+        var history = History(source.Document);
+        Equal(FiscalSigningState.Rejected, history[2].State);
+        Equal(FiscalSigningState.Unknown, history[3].State);
+        Equal(0, http.Calls);
+        Equal(0, http.Lookups);
+
+        source.Invoice.PaymentType = 0;
+        var signed = service.Sign(source.Document, scope, source, true);
+        Equal(FiscalSigningState.Signed, signed.State);
+        bool newAttempt = signed.Request.AttemptId != request.AttemptId;
+        Check(newAttempt, "The corrected retry should have a new attempt ID.");
+        Equal(1, http.Calls);
+        string json = Encoding.UTF8.GetString(http.Bytes);
+        var sent = JObject.Parse(json);
+        string invoiceUid = source.Document.DocumentId.ToString();
+        Equal(invoiceUid, (string)sent["Doc"]["InvoiceDetails"]["InvoiceUID"]);
+        Equal(5, (int)sent["Doc"]["Payments"][0]["Type"]);
+        Equal(JTokenType.Null, sent["Doc"]["Payments"][0]["EftposTID"].Type);
+    }
+
+    private static void PrepareExemptCredit()
+    {
+        var source = new Source();
+        var invoice = source.Invoice;
+        invoice.InvoiceType.OfficialEnumerator = 169;
+        invoice.TotalAmount = invoice.NettoAfterDiscount = 155.69m;
+        invoice.NettoAmount = 195.36m;
+        invoice.VatAmount = 0;
+        invoice.Trader.VatExemption = true;
+        invoice.DiscountAmount = invoice.DiscountAmountWhole = invoice.DiscountAmountRetail = 39.67m;
+        var line = invoice.InvoiceLines.Single();
+        line.Volume = 120m;
+        line.UnitPrice = line.UnitPriceWhole = line.UnitPriceRetail = 1.62800m;
+        line.DiscountAmount = line.DiscountAmountWhole = line.DiscountAmountRetail = 39.67m;
+        line.VatPercentage = line.VatAmount = 0;
+        line.TotalPrice = 155.69m;
+        var scope = Scope();
+        var request = source.Prepare(source.Document, scope);
+        var json = Encoding.UTF8.GetString(request.Payload);
+        var payload = JObject.Parse(json);
+        var detail = payload["Doc"]["TransactionLines"].Single();
+        Equal(120m, (decimal)detail["SaleQty"]);
+        Equal(1.29742m, (decimal)detail["ItemAmount"]);
+        Equal(155.69m, (decimal)detail["GrossAmount"]);
+        Equal(0m, (decimal)detail["VatAmount"]);
+    }
+
+    private static void SamtecFuelSummary()
+    {
+        var source = new Source();
+        var invoice = source.Invoice;
+        invoice.InvoiceType.OfficialEnumerator = 165;
+        invoice.TotalAmount = 198.40m;
+
+        var firstLine = invoice.InvoiceLines[0];
+        firstLine.InvoiceLineId = new Guid("20000000-0000-0000-0000-000000000000");
+        firstLine.UnitPriceRetail = 2.48m;
+        firstLine.DiscountAmount = 0;
+        firstLine.FuelType.EnumeratorValue = 20;
+
+        var secondLine = new InvoiceLine
+        {
+            InvoiceLineId = new Guid("10000000-0000-0000-0000-000000000000"),
+            InvoiceId = invoice.InvoiceId,
+            Volume = 30m,
+            TotalPrice = 74.40m,
+            VatAmount = 14.40m,
+            VatPercentage = 24m,
+            UnitPrice = 2.48m,
+            UnitPriceRetail = 2.48m,
+            FuelType = firstLine.FuelType
+        };
+        invoice.InvoiceLines.Add(secondLine);
+
+        const string printedLines = "DIESEL 50.00 2.480 100.00 24.00%\r\nDIESEL 30.00 2.480 60.00 24.00%";
+        var scope = Scope();
+        var request = HostFiscalSigningMapper.Invoice(invoice, scope, printedLines, false);
+        string payload = Encoding.UTF8.GetString(request.Payload);
+        var wire = JObject.Parse(payload);
+        Equal(printedLines, (string)wire["AtxtContent"]);
+        var lines = (JArray)wire["Doc"]["TransactionLines"];
+        Equal(1, lines.Count);
+        Equal(1, (int)lines[0]["LineNo"]);
+        Equal(80m, (decimal)lines[0]["SaleQty"]);
+        Equal(198.40m, (decimal)lines[0]["GrossAmount"]);
+        Equal(160m, (decimal)lines[0]["NetAmount"]);
+        Equal(38.40m, (decimal)lines[0]["VatAmount"]);
+        Equal(2.48m, (decimal)lines[0]["ItemAmount"]);
+        var legacy = new ASFuelControl.Invoicing.Tests.LegacySamtec();
+        string legacyJson = legacy.Build(invoice, printedLines);
+        var legacyWire = JObject.Parse(legacyJson);
+        Check(JToken.DeepEquals(lines, legacyWire["Doc"]["TransactionLines"]), "Legacy summary differs");
+        secondLine.Volume = 1950m;
+        foreach (decimal gross in new[] { 2469.13m, 2469.15m, 2469.14m })
+        {
+            invoice.TotalAmount = gross;
+            secondLine.TotalPrice = gross - firstLine.TotalPrice;
+            var original = HostFiscalSigningMapper.Invoice(invoice, scope, printedLines, false);
+            var review = SamtecFiscalSigner.ReviewFuelQuantity(original);
+            Equal(SamtecFiscalSigner.FuelSummaryFormat, original.PayloadFormat);
+            if (gross == 2469.14m)
+            {
+                Check(review == null, "An exact summary should need no correction");
+                continue;
+            }
+            Equal(2000m, review.OriginalQuantity);
+            decimal expected = gross == 2469.13m ? 2000.005m : 1999.995m;
+            Equal(expected, review.ProposedQuantity);
+            decimal reconciled = decimal.Round(review.ProposedQuantity * review.ItemAmount, 2);
+            Equal(gross, reconciled);
+            var corrected = SamtecFiscalSigner.ApplyReviewedFuelQuantity(original, expected);
+            string originalJson = Encoding.UTF8.GetString(original.Payload);
+            string correctedJson = Encoding.UTF8.GetString(corrected.Payload);
+            var expectedWire = JObject.Parse(originalJson);
+            expectedWire["Doc"]["TransactionLines"][0]["SaleQty"] = expected;
+            var correctedWire = JObject.Parse(correctedJson);
+            Check(JToken.DeepEquals(expectedWire, correctedWire), "Correction changed other signing fields");
+            var ordinary = new FiscalSigningRequest(original.AttemptId, original.Document, scope, SamtecFiscalSigner.Format, original.Payload);
+            Check(SamtecFiscalSigner.ReviewFuelQuantity(ordinary) == null, "Ordinary invoice offered a fuel summary adjustment");
+            var signer = new SamtecFiscalSigner(new SamtecDeviceProfile(scope, new Uri("http://localhost/")));
+            Throws(() => signer.Validate(ordinary));
+            Equal(1950m, secondLine.Volume);
+        }
+        secondLine.FuelType = new FuelType { EnumeratorValue = 30 };
+        var sourceLines = invoice.InvoiceLines.ToArray();
+        void SummarizeDifferentFuels()
+        {
+            HostFiscalSigningMapper.SummarizeFuelLines(invoice, sourceLines);
+        }
+        Throws(SummarizeDifferentFuels);
+        secondLine.FuelType.EnumeratorValue = 0;
+        var mixedSummary = HostFiscalSigningMapper.SummarizeFuelLines(invoice, sourceLines);
+        Check(mixedSummary == null, "A mixed goods invoice used the fuel summary");
+        invoice.InvoiceLines.Remove(secondLine);
+        invoice.TotalAmount = firstLine.TotalPrice;
+        var single = HostFiscalSigningMapper.Invoice(invoice, scope, printedLines, false);
+        Equal(SamtecFiscalSigner.Format, single.PayloadFormat);
+    }
+
+    private static void TestTotalizerAlertReceipt()
+    {
+        var source = new Source();
+        var invoice = source.Invoice;
+        invoice.InvoiceType.OfficialEnumerator = 173;
+        invoice.Trader = null;
+        invoice.Number = 160180;
+        invoice.TotalAmount = 650.29m;
+        var sale = new SalesTransaction { SalesTransactionId = Guid.NewGuid(), Volume = 504.100m, UnitPrice = 1.290m, TotalPrice = 650.289m };
+        var line = invoice.InvoiceLines[0];
+        line.SalesTransaction = sale;
+        line.SaleTransactionId = sale.SalesTransactionId;
+        line.Volume = sale.Volume;
+        line.UnitPrice = sale.UnitPrice;
+        line.UnitPriceRetail = sale.UnitPrice;
+        line.TotalPrice = 650.28m;
+        line.VatAmount = 125.85m;
+        line.DiscountAmount = 0m;
+
+        var builder = new ASFuelControl.Invoicing.Tests.LegacySamtec();
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            invoice.RecalculateInvoice();
+            Equal(650.29m, line.TotalPrice);
+            Equal(125.86m, line.VatAmount);
+            Equal(524.43m, invoice.NettoAfterDiscount);
+            Equal(650.289m, sale.TotalPrice);
+            string json = builder.Build(invoice, "Offline test");
+            var request = JObject.Parse(json);
+            var doc = request["Doc"];
+            var wireLine = doc["TransactionLines"][0];
+            string expectedId = invoice.InvoiceId.ToString();
+            Equal(expectedId, (string)doc["InvoiceDetails"]["InvoiceUID"]);
+            Equal(650.29m, (decimal)doc["InvoiceDetails"]["InvoiceTotal"]);
+            Equal(650.29m, (decimal)doc["Payments"][0]["Value"]);
+            Equal(650.29m, (decimal)wireLine["GrossAmount"]);
+            Equal(524.43m, (decimal)wireLine["NetAmount"]);
+            Equal(125.86m, (decimal)wireLine["VatAmount"]);
+            Equal(504.100m, (decimal)wireLine["SaleQty"]);
+            Equal(1.290m, (decimal)wireLine["ItemAmount"]);
+        }
+    }
+
     sealed class Source : IFiscalSigningSource
     {
         public FiscalDocumentReference Document; public Invoice Invoice; public Balance Balance; public TankFilling Filling;

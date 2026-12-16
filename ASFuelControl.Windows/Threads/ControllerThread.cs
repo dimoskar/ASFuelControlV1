@@ -717,9 +717,9 @@ namespace ASFuelControl.Windows.Threads
                     {
                         workFlow.Controller.AddFuelPoint(workFlow.Dispenser.ChannelId, workFlow.Dispenser.AddressId, workFlow.Dispenser.Nozzles.Length, workFlow.Dispenser.DecimalPlaces,
                             workFlow.Dispenser.VolumeDecimalPlaces, workFlow.Dispenser.UnitPriceDecimalPlaces, workFlow.Dispenser.TotalDecimalPlaces);
-                        var pumpController = workFlow.Controller as Common.IDeliveryAuthorization;
+                        var pumpController = workFlow.Controller as Common.INozzleReviewAuthorization;
                         if (pumpController != null)
-                            pumpController.SetSavedMeterCheck(workFlow.Dispenser.ChannelId, workFlow.Dispenser.AddressId, workFlow.Dispenser.HasMissingReviewMeter);
+                            pumpController.SetNozzleReviewCheck(workFlow.Dispenser.ChannelId, workFlow.Dispenser.AddressId, workFlow.Dispenser.BlocksNozzleAuthorization);
 
 
                         if (workFlow.Controller.EuromatEnabled && workFlow.Dispenser.EuromatNumber > 0)
@@ -981,7 +981,7 @@ namespace ASFuelControl.Windows.Threads
                                     {
                                         Common.Sales.SaleData sale = values.Sale;
 
-                                        VirtualNozzle saleNozzle = dispenser.Nozzles.Where(n => n.NozzleNumber == values.ActiveNozzle).FirstOrDefault();
+                                        VirtualNozzle saleNozzle = sale.DeliveryId.HasValue ? dispenser.GetProtocolNozzle(values.ActiveNozzle) : dispenser.Nozzles.FirstOrDefault(n => n.NozzleNumber == values.ActiveNozzle);
                                         if (saleNozzle != null)
                                         {
                                             saleNozzle.TotalVolumeCounter = sale.TotalizerEnd;
@@ -1016,25 +1016,28 @@ namespace ASFuelControl.Windows.Threads
                                     {
                                         VirtualNozzle nz = dispenser.Nozzles[i];
                                         decimal oldValue = nz.TotalVolumeCounter;
+                                        bool startup = NozzleSalePersistenceCoordinator.NeedsStartupMeter(nz.NozzleId);
                                         try
                                         {
-                                            nz.TotalVolumeCounter = workFlow.Controller.GetNozzleTotalVolume(nz.ParentDispenser.ChannelId, nz.ParentDispenser.AddressId, i + 1);
+                                            decimal reading = startup ? workFlow.Controller.GetNozzleTotalizer(dispenser.ChannelId, dispenser.AddressId, i + 1) : workFlow.Controller.GetNozzleTotalVolume(dispenser.ChannelId, dispenser.AddressId, i + 1);
+                                            if (reading < 0 || (startup && !controller.IsConnected))
+                                                continue;
+                                            nz.TotalVolumeCounter = reading;
+                                            var publish = this.QueryTotalsUpdate;
+                                            if (publish != null)
+                                            {
+                                                void PublishReading()
+                                                {
+                                                    var update = new FuelPump.QueryTotalsUpdateArgs { NozzleId = nz.NozzleId, TotalVolumeCounter = reading, IsStartupReading = startup };
+                                                    publish(this, update);
+                                                }
+                                                NozzleSalePersistenceCoordinator.PublishMeter(nz.NozzleId, oldValue, reading, startup, PublishReading);
+                                            }
                                         }
                                         catch(Exception ex)
                                         {
                                             string caption = string.Format("Channel {0}, Address {1}, NozzleNumber {2}", nz.ParentDispenser.ChannelId, nz.ParentDispenser.AddressId, i);
                                             Logger.Instance.LogToFile(caption, ex);
-                                        }
-                                        if(oldValue != nz.TotalVolumeCounter && nz.TotalVolumeCounter > 0)
-                                        {
-                                            if (this.QueryTotalsUpdate != null)
-                                            {
-                                                this.QueryTotalsUpdate(this, new FuelPump.QueryTotalsUpdateArgs()
-                                                {
-                                                    NozzleId = nz.NozzleId,
-                                                    TotalVolumeCounter = nz.TotalVolumeCounter
-                                                });
-                                            }
                                         }
                                     }
                                 }
@@ -1084,7 +1087,12 @@ namespace ASFuelControl.Windows.Threads
 
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
                                     if (this.DispenserValuesAvaliable != null)
-                                        this.DispenserValuesAvaliable(this, new DispenserValuesEventArgs(dispenser.DispenserId, values));
+                                    {
+                                        var args = new DispenserValuesEventArgs(dispenser.DispenserId, values);
+                                        if (values.TotalVolumes != null)
+                                            args.ReportedMeters = dispenser.GetReportedMeters(values.TotalVolumes);
+                                        this.DispenserValuesAvaliable(this, args);
+                                    }
                                     sw.Stop();
                                 }
                                 workFlow.ValidateTransitions();
@@ -1397,6 +1405,7 @@ namespace ASFuelControl.Windows.Threads
 
         public Guid DispenserId { set; get; }
         public Common.FuelPointValues Values { set; get; }
+        public Dictionary<Guid, decimal> ReportedMeters { get; internal set; }
 
         #endregion Public Properties
     }

@@ -156,4 +156,10 @@
   <data name="AlertData_TotalVolumeCounter" xml:space="preserve">
     <value>Συνολικός όγκος πωλήσεων</value>
   </data>
+  <data name="AlertData_TotalDifference" xml:space="preserve">
+    <value>Διαφορά ενδείξεων μετρητή</value>
+  </data>
+  <data name="AlertData_VolumeDifference" xml:space="preserve">
+    <value>Διαφορά όγκου (Lt)</value>
+  </data>
 </root>

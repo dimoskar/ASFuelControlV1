@@ -64,9 +64,19 @@ namespace ASFuelControl.Windows.UI.Controls
             Disposed += (s,e) => Program.AdminConnectedEvent -= AdminConnectedChanged;
             recover = Button("Ανάκτηση κατάστασης",async () => {
                 var id = invoiceId; string recovered = null;
+                var displayedAttempt = status?.Attempts.LastOrDefault(a => a.Family == "Signing");
                 await Run(() => recovered = SharedInvoiceRuntime.RecoverStatus(id));
                 if (IsDisposed || invoiceId != id || recovered == null) return;
                 if (status?.ProviderResend?.CanResend == true) await ConfirmProviderResend(id,recovered);
+                else if (recovered == "Unknown" && status?.UnconfirmedSamtecAttempt != null &&
+                    displayedAttempt?.AttemptId == status.UnconfirmedSamtecAttempt.AttemptId)
+                {
+                    await ConfirmUnsignedSigning(id);
+                }
+                else if (recovered == "Rejected" && status?.State("Signing") == "Rejected")
+                {
+                    RadMessageBox.Show("Μπορείτε να ελέγξετε τον τρόπο πληρωμής και να επιλέξετε «Διαβίβαση».", "Ανάκτηση σήμανσης");
+                }
                 else RadMessageBox.Show(recovered,"Ανάκτηση");
             },paymentActions);
             retryPayment = Button("Επανάληψη πληρωμής",async () => {
@@ -98,21 +108,7 @@ namespace ASFuelControl.Windows.UI.Controls
                 }
             },paymentActions);
             retryPayment.Enabled = false; retryPayment.Visible = false;
-            changePayment = Button("Αλλαγή τρόπου πληρωμής",async () => {
-                if (Busy || status?.CanChangePaymentMethod != true) return;
-                int selected;
-                if (!SelectPaymentMethod(status.PaymentType,out selected) || selected == status.PaymentType) return;
-                var description = Common.Enumerators.EnumToList.GetDescription<Common.Enumerators.PaymentTypeEnum>(
-                    (Common.Enumerators.PaymentTypeEnum)selected);
-                if (RadMessageBox.Show("Να αλλάξει ο τρόπος πληρωμής σε «" + description + "»;\r\n\r\n" +
-                    "Το προηγούμενο μη ολοκληρωμένο payload θα παραμείνει στο ιστορικό και θα δημιουργηθεί νέο πριν από την επόμενη έκδοση.",
-                    "Αλλαγή τρόπου πληρωμής",MessageBoxButtons.YesNo,RadMessageIcon.Exclamation) != DialogResult.Yes) return;
-                var id = invoiceId;
-                await Run(() => {
-                    var message = SharedInvoiceRuntime.ChangePaymentMethod(id,selected);
-                    lastActionInvoiceId = id; lastActionMessage = message;
-                });
-            });
+            changePayment = Button("Αλλαγή τρόπου πληρωμής", ChangePaymentMethod);
             changePayment.Width = 205;
             changePayment.Visible = changePayment.Enabled = false;
             voidPayment = Button("Ακύρωση πληρωμής",async () => {
@@ -214,7 +210,40 @@ namespace ASFuelControl.Windows.UI.Controls
                 if (status?.ProviderResend?.CanResend == true) { await ConfirmProviderResend(id,null); return; }
                 bool rejectedSubmission = status.State("Submission") == "Rejected";
                 bool rejectedSigning = status.State("Signing") == "Rejected";
-                var question = rejectedSigning
+                var previousSigning = status.Attempts.LastOrDefault(a => a.Family == "Signing");
+                bool confirmedUnsigned = ASFuelControl.Invoicing.InvoiceWorkflowService.IsConfirmedUnsignedSamtec(previousSigning);
+                var savedSigning = status.Snapshot?.Signing;
+                confirmedUnsigned = confirmedUnsigned && savedSigning != null;
+                var adjustment = rejectedSigning ? Exedron.Invoicing.Adapters.Samtec.SamtecFiscalSigner.ReviewFuelQuantity(savedSigning) : null;
+                if (adjustment != null)
+                {
+                    string review = adjustment.ConfirmationText() + "\r\n\r\nΜε «Όχι» συνεχίζετε στις συνήθεις επιλογές επανυποβολής.";
+                    var decision = RadMessageBox.Show(review, "Ποσότητα συγκεντρωτικής γραμμής καυσίμου", MessageBoxButtons.YesNoCancel);
+                    if (decision == DialogResult.Yes)
+                    {
+                        var attemptId = previousSigning.AttemptId;
+                        var revision = previousSigning.Revision;
+                        ASFuelControl.Invoicing.InvoiceWorkflowResult corrected = null;
+                        void ResumeWithReviewedQuantity()
+                        {
+                            corrected = SharedInvoiceRuntime.ResumeIssuance(id, attemptId, revision, savedSigning.PayloadSha256, adjustment.ProposedQuantity);
+                            RecordResult(id, corrected);
+                        }
+                        await Run(ResumeWithReviewedQuantity);
+                        if (!IsDisposed && invoiceId == id && corrected != null)
+                        {
+                            ShowResult(corrected, "Σήμανση");
+                        }
+                        return;
+                    }
+                    if (decision != DialogResult.No)
+                    {
+                        return;
+                    }
+                }
+                var question = confirmedUnsigned
+                    ? SavedSamtecResendQuestion(savedSigning)
+                    : rejectedSigning
                     ? "Να δημιουργηθεί νέα αίτηση σήμανσης με τα τρέχοντα διορθωμένα στοιχεία του παραστατικού; Η απορριφθείσα προσπάθεια θα παραμείνει στο ιστορικό."
                     : rejectedSubmission
                     ? "Να γίνει νέα διαβίβαση με το διορθωμένο αίτημα; Η απορριφθείσα προσπάθεια θα παραμείνει στο ιστορικό."
@@ -226,7 +255,14 @@ namespace ASFuelControl.Windows.UI.Controls
                 if (RadMessageBox.Show(question, "Έκδοση",MessageBoxButtons.YesNo) == DialogResult.Yes)
                 {
                     ASFuelControl.Invoicing.InvoiceWorkflowResult result = null;
-                    await Run(() => { result = SharedInvoiceRuntime.ResumeIssuance(id); RecordResult(id,result); });
+                    void Resume()
+                    {
+                        result = confirmedUnsigned
+                            ? SharedInvoiceRuntime.ResumeIssuance(id, previousSigning.AttemptId, previousSigning.Revision, savedSigning.PayloadSha256)
+                            : SharedInvoiceRuntime.ResumeIssuance(id);
+                        RecordResult(id, result);
+                    }
+                    await Run(Resume);
                     if (!IsDisposed && invoiceId == id && result != null) ShowResult(result,"Διαβίβαση");
                 }
             });
@@ -585,7 +621,11 @@ namespace ASFuelControl.Windows.UI.Controls
                 bool paymentRecoveryVisible = status != null &&
                     (status.PaymentType == (int)Common.Enumerators.PaymentTypeEnum.CreditCard ||
                      status.PaymentType == (int)Common.Enumerators.PaymentTypeEnum.IRIS);
-                recover.Visible = paymentRecoveryVisible;
+                var signingState = status?.State("Signing");
+                bool signingRecoveryVisible = snapshot?.Signing != null &&
+                    (signingState == "Unknown" || signingState == "Signing");
+                bool statusRecoveryVisible = paymentRecoveryVisible || signingRecoveryVisible;
+                recover.Visible = statusRecoveryVisible;
                 recover.Enabled = false;
                 retryPayment.Visible = snapshot?.Payment != null;
                 retryPayment.Enabled = snapshot?.Payment != null && status.RetryPaymentAttemptId.HasValue;
@@ -598,8 +638,7 @@ namespace ASFuelControl.Windows.UI.Controls
                 recoverRefund.Enabled = status?.CanRecoverRefund == true;
                 diagnostics.Visible = status?.PaymentAttemptId.HasValue == true || status?.Compensation != null || snapshot?.Payment != null;
                 diagnostics.Enabled = diagnostics.Visible;
-                changePayment.Visible = status?.CanChangePaymentMethod == true;
-                changePayment.Enabled = status?.CanChangePaymentMethod == true;
+                changePayment.Visible = changePayment.Enabled = status?.CanChangePaymentMethod == true;
                 var submissionState = status?.State("Submission");
                 bool submissionRecoveryRequired =
                     SubmissionRecoveryRequired(status);
@@ -625,7 +664,7 @@ namespace ASFuelControl.Windows.UI.Controls
                     "\r\nΔιαβίβαση: " + (snapshot.Provider == null ? "Χωρίς διαβίβαση" : StateLabel(status.State("Submission"))) + "    Εκτύπωση: " + PrintStatus();
                 if (!string.IsNullOrWhiteSpace(status.ConnectionProblem)) summary.Text += "\r\nΈλεγχος σύνδεσης: " + status.ConnectionProblem;
                 if (status.State("Submission") == "Rejected" &&
-                    !status.LegacyMyDataError228)
+                    !status.LegacyDuplicateNeedsRecovery)
                     summary.Text += "\r\nΗ προηγούμενη διαβίβαση απορρίφθηκε. Επιλέξτε «Επανάληψη διαβίβασης» για νέα προσπάθεια με το διορθωμένο αίτημα.";
                 if (status.CanReissueAfterIssueDateMismatch)
                     summary.Text += "\r\nΗ απόρριψη αφορά παλιά ημερομηνία έκδοσης ή διακίνησης. Η επανάληψη θα ζητήσει επιβεβαίωση για σημερινή ημερομηνία και νέο αριθμό.";
@@ -641,7 +680,7 @@ namespace ASFuelControl.Windows.UI.Controls
                 {
                     bool alreadyReported = submissionState ==
                         "ReconciliationRequired" ||
-                        status.LegacyMyDataError228;
+                        status.LegacyDuplicateNeedsRecovery;
                     summary.Text += alreadyReported
                         ? "\r\nΟ πάροχος ή η ΑΑΔΕ ανέφερε ότι το παραστατικό έχει ήδη διαβιβαστεί. Δεν επιτρέπεται νέα αποστολή. " +
                           "Επιλέξτε «Ανάκτηση διαβίβασης» για ασφαλή ανάκτηση και επαλήθευση των στοιχείων σήμανσης."
@@ -664,6 +703,11 @@ namespace ASFuelControl.Windows.UI.Controls
                     "\r\nΤρόπος POS: " + (snapshot.Payment.PosMode ?? (snapshot.Payment.Provider.ProviderKey == "Ilyda.Direct" ? snapshot.Payment.IlydaProtocol :
                     snapshot.Payment.ITimologiaSignatureFormat == 1 ? "EDPS / Viva (παλαιό προφίλ)" : "Mellon / ePay / Cardlink / Nexi (παλαιό προφίλ)")) +
                     "\r\n" + (status.RetryPaymentAttemptId.HasValue ? "Αναμονή επανάληψης" : StateLabel(status.State("Payment"))) + "\r\n" + Details("Payment");
+                if (status.AutomaticPaymentRecoveryPaused)
+                {
+                    payment.Text += "\r\n" + ASFuelControl.Invoicing.InvoiceWorkflowService.ManualPaymentRecoveryMessage;
+                    summary.Text += "\r\n" + ASFuelControl.Invoicing.InvoiceWorkflowService.ManualPaymentRecoveryMessage;
+                }
                 var latestPayment = status.Attempts.LastOrDefault(a => a.Family == "Payment" && a.Operation == "Payment");
                 var latestAttempt = latestPayment == null ? null : JObject.Parse(latestPayment.SnapshotJson)["Attempt"];
                 var operatorRetryId = latestAttempt?["OperatorRetryOfAttemptId"];
@@ -699,23 +743,23 @@ namespace ASFuelControl.Windows.UI.Controls
                         "\r\nΕνέργεια: " + status.Compensation.Id +
                         "\r\nΑρχική πληρωμή: " + status.Compensation.OriginalPaymentAttemptId +
                         (string.IsNullOrWhiteSpace(status.Compensation.Evidence) ? "" : "\r\n" + status.Compensation.Evidence);
-                if (status.RefundOriginalInvoiceId.HasValue)
+                if (status.RefundOriginalInvoiceId.HasValue && (status.IsRefundPayment || status.CanRefundPayment))
                     payment.Text += "\r\nΑρχικό παραστατικό επιστροφής: " + status.RefundOriginalInvoiceId;
                 printing.Text = PrintStatus() + "\r\n" + snapshot.PrintDestination + "\r\nΗ παράδοση στα Windows δεν επιβεβαιώνει φυσική εκτύπωση.\r\n" + Details("Print");
-                if (status.State("Signing") == "Unknown")
+                if (signingState == "Unknown")
                 {
                     var signingDiagnostic = SigningDiagnostic();
                     summary.Text += (signingDiagnostic ?? "").StartsWith(
                         "Automatic signing retries were exhausted",StringComparison.Ordinal)
                         ? "\r\nΗ αυτόματη επανάληψη σήμανσης παραμένει ενεργή ανά 5 λεπτά με το ίδιο Invoice UID."
-                        : "\r\nΕλέγξτε την έκβαση στον μηχανισμό. Δεν επιτρέπεται νέα σήμανση.";
+                        : "\r\nΕπιλέξτε «Ανάκτηση κατάστασης» στην καρτέλα «Πληρωμή» για έλεγχο της σήμανσης.";
                     if (!string.IsNullOrWhiteSpace(signingDiagnostic)) summary.Text += "\r\n" + signingDiagnostic;
                 }
                 evidence.Text = string.Join("\r\n",status.Attempts.Select(a => a.Family + " · " + a.AttemptId + "\r\nSHA-256: " + a.RequestSha256)) +
                     "\r\n" + Details("Submission") + "\r\n" + Details("Signing");
                 if (snapshot.Provider != null) evidence.Text += "\r\nΑποθηκευμένος λογαριασμός / συνδρομή: " + snapshot.Provider.Account + "\r\nΠροφίλ διαπιστευτηρίων: " + snapshot.Provider.CredentialProfile;
                 if (configured != null) evidence.Text += "\r\nΠροφίλ από τις τρέχουσες ρυθμίσεις: " + configured.CredentialProfile;
-                recover.Enabled = paymentRecoveryVisible && status.Attempts.Any() &&
+                recover.Enabled = statusRecoveryVisible && status.Attempts.Any() &&
                     !status.Attempts.Any(a => a.Family == "Print" && a.Operation != "PrintTF2");
                 resume.Enabled = submissionRecoveryRequired ||
                     status.ProviderResend?.CanResend == true ||
@@ -765,7 +809,7 @@ namespace ASFuelControl.Windows.UI.Controls
                 submissionState == "Sending" ||
                 submissionState == "QueueFailed" ||
                 submissionState == "ReconciliationRequired" ||
-                invoiceStatus.LegacyMyDataError228;
+                invoiceStatus.LegacyDuplicateNeedsRecovery;
         }
         private string PrintStatus() => status.AlreadyPrinted && !status.Attempts.Any(a => a.Family == "Print")
             ? "Ήδη εκτυπωμένο · δεν έγινε νέα εκτύπωση" : StateLabel(status.State("Print"));
@@ -862,6 +906,7 @@ namespace ASFuelControl.Windows.UI.Controls
                 case "QueueFailed": return "Σφάλμα ουράς — απαιτείται παρέμβαση";
                 case "ReconciliationRequired": return "Απαιτείται ανάκτηση από πάροχο / ΑΑΔΕ";
                 case "RetryAuthorized": return "Εγκρίθηκε νέα διαβίβαση";
+                case "Superseded": return "Αντικαταστάθηκε με αλλαγή τρόπου πληρωμής";
                 case "Declined": return "Μη εγκεκριμένο";
                 case "FailedBeforeDispatch": return "Τοπική αποτυχία";
                 case "Dispatching": return "Σε εκτύπωση";
@@ -886,6 +931,42 @@ namespace ASFuelControl.Windows.UI.Controls
             catch (Exception ex) { lastActionInvoiceId = actionInvoiceId; lastActionMessage = ex.Message; if (invoiceId == actionInvoiceId) RadMessageBox.Show(ex.Message,"Κοινή τιμολόγηση",MessageBoxButtons.OK,RadMessageIcon.Error); }
             finally { Busy = false; if (!IsDisposed) { actions.Enabled = true; LoadInvoice(invoiceId); ActionCompleted?.Invoke(this,EventArgs.Empty); } }
         }
+        private static string SavedSamtecResendQuestion(FiscalSigningRequest request)
+        {
+            string json = Encoding.UTF8.GetString(request.Payload);
+            var wire = JObject.Parse(json);
+            var payment = wire["Doc"]?["Payments"]?.First;
+            int? type = (int?)payment?["Type"];
+            string paymentMethod = type == 5 ? "Πίστωση" : type == 1 ? "POS" : "Τύπος " + type;
+            string details = payment == null ? "" : "\r\n" + paymentMethod + " · " + ((decimal?)payment["Value"])?.ToString("F2") + " €";
+            return "Να σταλεί το αποθηκευμένο αίτημα στην ίδια συσκευή Samtec;" +
+                "\r\nΠαραστατικό " + (string)wire["Doc"]?["InvoiceDetails"]?["InvoiceNo"] + details;
+        }
+
+        private async Task ConfirmUnsignedSigning(Guid id)
+        {
+            var attempt = status.UnconfirmedSamtecAttempt;
+            var signing = status.Snapshot.Signing;
+            string message = "Επιβεβαίωσε η Samtec ότι το παραστατικό δεν σημάνθηκε μετά την τελευταία προσπάθεια;" +
+                "\r\nΕάν χρησιμοποιήθηκε POS, επιβεβαιώστε επίσης από το ημερολόγιο του POS ότι δεν έγινε χρέωση." +
+                "\r\n\r\nUID: " + id + "\r\nΣυσκευή: " + signing.Scope.DeviceId + "\r\nΠροσπάθεια: " + attempt.AttemptId;
+            var answer = RadMessageBox.Show(message, "Επιβεβαίωση μη σήμανσης", MessageBoxButtons.YesNo, RadMessageIcon.Question);
+            if (answer != DialogResult.Yes) return;
+            string reference;
+            if (!AskReason("Επιβεβαίωση μη σήμανσης", "Πηγή επιβεβαίωσης Samtec και, εφόσον χρησιμοποιήθηκε, POS", out reference)) return;
+            string state = null;
+            void RecordConfirmation()
+            {
+                state = SharedInvoiceRuntime.ConfirmSamtecUnsigned(id, attempt.AttemptId, attempt.Revision, reference);
+            }
+            await Run(RecordConfirmation);
+            if (IsDisposed || invoiceId != id || state == null) return;
+            var result = state == "Rejected"
+                ? "Η μη σήμανση καταγράφηκε. Ελέγξτε τον τρόπο πληρωμής και επιλέξτε «Διαβίβαση»."
+                : StateLabel(state);
+            RadMessageBox.Show(result, "Ανάκτηση σήμανσης");
+        }
+
         private async Task ConfirmProviderResend(Guid id,string recoveryMessage)
         {
             var assessment = status?.ProviderResend;
@@ -1015,6 +1096,36 @@ namespace ASFuelControl.Windows.UI.Controls
                 reason = text.Text.Trim(); confirmed = choice.SelectedIndex == 0; return ok;
             }
         }
+        private async Task ChangePaymentMethod()
+        {
+            if (Busy || ReadFailed || status == null) return;
+            Guid id = invoiceId;
+            Guid? attemptId = status.PaymentChangeAttemptId;
+            if (!status.CanChangePaymentMethod) return;
+
+            int previous = status.PaymentType;
+            int selected;
+            if (!SelectPaymentMethod(previous, out selected) || selected == previous) return;
+            string method = Common.Enumerators.EnumToList.GetDescription<Common.Enumerators.PaymentTypeEnum>((Common.Enumerators.PaymentTypeEnum)selected);
+            string question = "Να αλλάξει ο τρόπος πληρωμής σε «" + method + "»;";
+            if (attemptId.HasValue)
+            {
+                var entry = status.Attempts.Single(item => item.AttemptId == attemptId);
+                string json = Encoding.UTF8.GetString(entry.RequestPayload);
+                var request = JsonConvert.DeserializeObject<ProviderPaymentAttemptRequest>(json);
+                question = string.Format("POS {0} · {1:N2} €\r\nΔεν υπάρχουν καταγεγραμμένα στοιχεία πληρωμής. Ελέγξτε αν έγινε χρέωση στο POS.\r\n\r\n{2} Η αλλαγή γίνεται με δική σας ευθύνη.", request.TerminalId, request.Amount, question);
+            }
+            var confirmation = RadMessageBox.Show(question, "Αλλαγή τρόπου πληρωμής", MessageBoxButtons.YesNo, RadMessageIcon.Exclamation);
+            if (confirmation != DialogResult.Yes) return;
+
+            void SaveChange()
+            {
+                lastActionMessage = SharedInvoiceRuntime.ChangePaymentMethod(id, previous, selected, attemptId);
+                lastActionInvoiceId = id;
+            }
+            await Run(SaveChange);
+        }
+
         private bool AskReason(string title,string prompt,out string reason)
         {
             using (var dialog = new RadForm { Text = title,ClientSize = new Size(550,180),StartPosition = FormStartPosition.CenterParent })

@@ -253,11 +253,14 @@ namespace ASFuelControl.DartMithra
             driver.Report(pump, FuelPointStatusEnum.TransactionCompleted);
             var row = store.Load(pump).Single();
             pump.ActiveNozzleIndex = 1;
+            bool otherAuthorized = driver.AuthorizeDispenser(1, 1);
+            Check(otherAuthorized && store.Load(pump).Length == 2, "Nozzle 1's missing meter blocked nozzle 2");
+            pump.ActiveNozzleIndex = 0;
             pump.Nozzles[0].QueryTotals = false;
             bool authorized = driver.AuthorizeDispenserAmountPreset(1, 1, 25);
             var state = driver.GetDeliveryAuthorizationState(1, 1);
             Check(!authorized && !pump.QueryAuthorize && pump.Nozzles[0].QueryTotals && state == DeliveryAuthorizationState.MeterUnavailable,
-                "Another nozzle escaped the unknown closing meter or requested the wrong nozzle");
+                "The nozzle with the unknown closing meter escaped its block or requested the wrong meter");
             driver.MeterSample(pump, 10100);
             state = driver.GetDeliveryAuthorizationState(1, 1);
             Check(state == DeliveryAuthorizationState.MeterUnavailable, "A single sample cleared the missing meter indication");
@@ -272,12 +275,34 @@ namespace ASFuelControl.DartMithra
             driver.GetDispenserValues(1, 1);
             authorized = driver.AuthorizeDispenser(1, 1);
             Check(!authorized, "A different sale ID released authorization");
+            var dispenser = new ASFuelControl.VirtualDevices.VirtualDispenser();
+            dispenser.Nozzles = new[] { new ASFuelControl.VirtualDevices.VirtualNozzle { NozzleNumber = 4 }, new ASFuelControl.VirtualDevices.VirtualNozzle { NozzleNumber = 7 } };
+            var first = dispenser.Nozzles[0];
+            var second = dispenser.Nozzles[1];
+            first.NozzleId = Guid.NewGuid();
+            second.NozzleId = Guid.NewGuid();
+            first.NozzleOfficialNumber = 2;
+            second.NozzleOfficialNumber = 1;
+            var readings = dispenser.GetReportedMeters(new decimal[] { 3171661, 4684656 });
+            Check(readings[first.NozzleId] == 3171661 && readings[second.NozzleId] == 4684656, "Official numbering swapped the two meter readings");
+            var owner = dispenser.GetProtocolNozzle(2);
+            Check(owner == second, "The recovered sale and the meter were mapped to different nozzles");
+            driver.SetNozzleReviewCheck(1, 1, dispenser.BlocksNozzleAuthorization);
+            dispenser.RegisterReviewSale(row.Id, 4, false);
             Program.CommitSale(row.Id, true, 10100);
             driver.RetryClose(1, 1);
             driver.GetDispenserValues(1, 1);
             authorized = driver.AuthorizeDispenser(1, 1);
-            var next = store.Load(pump).Single();
-            Check(authorized && next.Nozzle == 2 && next.Id != row.Id, "Pending invoice review blocked or absorbed the second sale");
+            bool preset = driver.AuthorizeDispenserVolumePreset(1, 1, 5);
+            Check(!authorized && !preset && dispenser.DeliveryAuthorization == DeliveryAuthorizationState.WaitingForSaleReview, "Nozzle 1 escaped its unresolved review");
+            pump.ActiveNozzleIndex = 1;
+            authorized = driver.AuthorizeDispenserAmountPreset(1, 1, 25);
+            Check(authorized, "Nozzle 2 was blocked by the saved review on nozzle 1");
+            pump.ActiveNozzleIndex = 0;
+            dispenser.ResolveReviewSale(row.Id);
+            authorized = driver.AuthorizeDispenser(1, 1);
+            var next = store.Load(pump).Single(r => r.Nozzle == 1);
+            Check(authorized && next.Id != row.Id, "Resolved review did not release nozzle 1 for a new sale");
         }
 
         private static void ExercisePolledDriver(string connection)
@@ -301,7 +326,7 @@ namespace ASFuelControl.DartMithra
             driver.NextValues = new FuelPointValues { ActiveNozzle = 1, Sale = new SaleData { TotalizerStart = 10000, UnitPrice = 2,
                 TotalPrice = 10, TotalVolume = 5, DisplayPrice = 10, DisplayVolume = 5 } };
             adapter.GetDispenserValues(1, 1);
-            driver.NextValues = new FuelPointValues { ActiveNozzle = 1, Status = FuelPointStatusEnum.Nozzle };
+            driver.NextValues = new FuelPointValues { ActiveNozzle = 0, Status = FuelPointStatusEnum.Nozzle };
             adapter.GetDispenserValues(1, 1);
             authorized = adapter.AuthorizeDispenser(1, 1);
             Check(!authorized && driver.RequestedNozzle == 1 && driver.Authorizations == 1, "Missing meter bypassed the plug-in gate");
@@ -312,11 +337,24 @@ namespace ASFuelControl.DartMithra
                 "The plug-in meter response did not recover the delivery");
             authorized = adapter.AuthorizeDispenser(1, 1);
             Check(!authorized, "Plug-in advanced before its sale was saved");
+            var dispenser = new ASFuelControl.VirtualDevices.VirtualDispenser();
+            dispenser.Nozzles = new[] { new ASFuelControl.VirtualDevices.VirtualNozzle { NozzleNumber = 1 }, new ASFuelControl.VirtualDevices.VirtualNozzle { NozzleNumber = 2 } };
+            adapter.SetNozzleReviewCheck(1, 1, dispenser.BlocksNozzleAuthorization);
+            dispenser.RegisterReviewSale(close.Sale.SalesId, 1, false);
             Program.CommitSale(close.Sale.SalesId, true, 10500);
             adapter.RetryClose(1, 1);
             adapter.GetDispenserValues(1, 1);
+            authorized = adapter.AuthorizeDispenserAmountPreset(1, 1, 5);
+            Check(!authorized && driver.Authorizations == 1, "Plug-in authorized another nozzle during review");
+            driver.NextValues = new FuelPointValues { ActiveNozzle = 1, Status = FuelPointStatusEnum.Nozzle };
+            adapter.GetDispenserValues(1, 1);
             authorized = adapter.AuthorizeDispenser(1, 1);
-            Check(authorized && driver.Authorizations == 2, "Plug-in waited for the operator to finish invoice review");
+            Check(authorized && driver.Authorizations == 2, "Plug-in blocked nozzle 2 while nozzle 1 awaited review");
+            dispenser.ResolveReviewSale(close.Sale.SalesId);
+            driver.NextValues = new FuelPointValues { ActiveNozzle = 0, Status = FuelPointStatusEnum.Nozzle };
+            adapter.GetDispenserValues(1, 1);
+            authorized = adapter.AuthorizeDispenser(1, 1);
+            Check(authorized && driver.Authorizations == 3, "Plug-in failed to authorize after review");
         }
 
         private static void ExerciseSavedMissingMeter(string connection)

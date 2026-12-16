@@ -4,12 +4,64 @@ using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Xml.Linq;
 using Exedron.Invoicing.Core;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace Exedron.Invoicing.Adapters.Samtec
 {
+    public sealed class SamtecFuelQuantityAdjustment
+    {
+        public decimal OriginalQuantity { get; private set; }
+        public decimal ProposedQuantity { get; private set; }
+        public decimal ItemAmount { get; private set; }
+        public decimal CalculatedGross { get; private set; }
+        public decimal GrossAmount { get; private set; }
+
+        public static SamtecFuelQuantityAdjustment Calculate(decimal quantity, decimal price, decimal signedGross)
+        {
+            decimal gross = Math.Abs(signedGross);
+            if (price <= 0 || quantity <= 0 || price != decimal.Round(gross / quantity, 5))
+            {
+                return null;
+            }
+            decimal product = decimal.Round(quantity * price, 2);
+            if (product == gross)
+            {
+                return null;
+            }
+            // Start at the nearest edge of the cent's rounding interval. Check
+            // its neighbour too because midpoint-to-even can exclude the edge.
+            bool increase = product < gross;
+            decimal edge = (increase ? gross - 0.005m : gross + 0.005m) * 1000m / price;
+            decimal millilitres = increase ? decimal.Ceiling(edge) : decimal.Floor(edge);
+            decimal proposed = millilitres / 1000m;
+            if (decimal.Round(proposed * price, 2) != gross)
+            {
+                proposed += increase ? 0.001m : -0.001m;
+            }
+            if (proposed <= 0 || decimal.Round(proposed * price, 2) != gross)
+            {
+                return null;
+            }
+            return new SamtecFuelQuantityAdjustment
+            {
+                OriginalQuantity = quantity, ProposedQuantity = proposed, ItemAmount = price,
+                CalculatedGross = product, GrossAmount = gross
+            };
+        }
+
+        public string ConfirmationText()
+        {
+            return string.Format(CultureInfo.CurrentCulture,
+                "Ποσότητα στο αίτημα Samtec: {0:F3} L × {1:F5} €/L = {2:F2} €.\r\n" +
+                "Προτεινόμενη ποσότητα: {3:F3} L × {1:F5} €/L = {4:F2} €.\r\n\r\n" +
+                "Να χρησιμοποιηθεί η προτεινόμενη ποσότητα μόνο για τη σήμανση του ίδιου παραστατικού;",
+                OriginalQuantity, ItemAmount, CalculatedGross, ProposedQuantity, GrossAmount);
+        }
+    }
+
     // DeviceId identifies an immutable, versioned configuration profile. The host must
     // retain old profiles for historical requests, rather than resolve through current settings.
     public sealed class SamtecDeviceProfile
@@ -42,7 +94,13 @@ namespace Exedron.Invoicing.Adapters.Samtec
     {
         public const string Key = "Samtec";
         public const string Format = "samtec-sign-json/v1";
+        public const string FuelSummaryFormat = "samtec-fuel-summary/v1";
         private const string RetryableDiagnostic = "SAMTEC_RETRYABLE: ";
+        public const string OperatorReconciliationDiagnostic =
+            "Operator evidence confirms Samtec did not sign and POS did not charge.";
+        public const string ConfirmedUnsignedDiagnostic = "Operator verified with Samtec that the invoice was not signed.";
+        private const string RecordedXmlParsingDiagnostic =
+            "The recorded device response remains unconfirmed: JsonReaderException";
         private readonly SamtecDeviceProfile profile;
         private readonly HttpClient client;
         public SamtecFiscalSigner(SamtecDeviceProfile profile, HttpMessageHandler transport = null)
@@ -101,9 +159,16 @@ namespace Exedron.Invoicing.Adapters.Samtec
 
         public static FiscalSigningRequest Prepare(FiscalDocumentReference document, FiscalSigningScope scope, Request wire)
         {
+            return Prepare(document, scope, wire, Format);
+        }
+
+        public static FiscalSigningRequest Prepare(FiscalDocumentReference document, FiscalSigningScope scope, Request wire, string format)
+        {
             if (wire == null) throw new ArgumentNullException(nameof(wire));
-            var request = new FiscalSigningRequest(Guid.NewGuid(), document, scope, Format,
-                new UTF8Encoding(false).GetBytes(JsonConvert.SerializeObject(wire)));
+            var attempt = Guid.NewGuid();
+            string json = JsonConvert.SerializeObject(wire);
+            byte[] payload = Encoding.UTF8.GetBytes(json);
+            var request = new FiscalSigningRequest(attempt, document, scope, format, payload);
             ValidatePayload(request);
             return request;
         }
@@ -122,7 +187,7 @@ namespace Exedron.Invoicing.Adapters.Samtec
                 new JsonSerializerSettings { MissingMemberHandling = MissingMemberHandling.Error });
         private static void ValidatePayload(FiscalSigningRequest request)
         {
-            if (request.PayloadFormat != Format || request.Scope.SignerKey != Key)
+            if ((request.PayloadFormat != Format && request.PayloadFormat != FuelSummaryFormat) || request.Scope.SignerKey != Key)
                 throw new InvalidOperationException("Unsupported Samtec payload format or signer.");
             // Reject unmodelled fields (including hidden device commands) before transport.
             var wire = Deserialize(request);
@@ -155,7 +220,8 @@ namespace Exedron.Invoicing.Adapters.Samtec
                         if (line.ItemAmount <= 0 || line.SaleQty <= 0 || line.NetAmount < 0 ||
                             line.VatAmount < 0 || gross <= 0 ||
                             decimal.Round(line.NetAmount + line.VatAmount,2) != gross ||
-                            product != gross)
+                            (product != gross && !(request.PayloadFormat == FuelSummaryFormat && wire.Doc.TransactionLines.Length == 1 && line.FuelCode > 0 &&
+                                line.MeasurementUnit == 3 && line.ItemAmount == decimal.Round(gross / line.SaleQty, 5))))
                             throw new InvalidOperationException(
                                 "A Samtec transaction line must use a VAT-inclusive ItemAmount consistent with its gross total.");
                     }
@@ -271,7 +337,21 @@ namespace Exedron.Invoicing.Adapters.Samtec
             if ((recordedDiagnostic ?? "").StartsWith(RetryableDiagnostic,StringComparison.Ordinal) ||
                 (recordedDiagnostic ?? "").StartsWith("Automatic signing retries were exhausted",StringComparison.Ordinal))
                 return FiscalSigningResult.Unknown(request.AttemptId,recordedResponse,recordedDiagnostic);
-            try { return Parse(request, recordedResponse); }
+            try
+            {
+                if (recordedDiagnostic == OperatorReconciliationDiagnostic || recordedDiagnostic == ConfirmedUnsignedDiagnostic ||
+                    recordedDiagnostic == RecordedXmlParsingDiagnostic)
+                {
+                    bool reconciled = MatchesRecordedOperatorReconciliation(request, recordedResponse);
+                    if (reconciled)
+                    {
+                        string diagnostic = recordedDiagnostic == ConfirmedUnsignedDiagnostic ? ConfirmedUnsignedDiagnostic : OperatorReconciliationDiagnostic;
+                        return FiscalSigningResult.Rejected(request.AttemptId, recordedResponse, diagnostic);
+                    }
+                }
+
+                return Parse(request, recordedResponse);
+            }
             catch (Exception ex)
             {
                 return FiscalSigningResult.Unknown(request.AttemptId, recordedResponse,
@@ -279,14 +359,137 @@ namespace Exedron.Invoicing.Adapters.Samtec
             }
         }
 
+        public static FiscalSigningResult RecordConfirmedUnsigned(FiscalSigningRequest request, string operatorName, string reference)
+        {
+            if (string.IsNullOrWhiteSpace(operatorName) || string.IsNullOrWhiteSpace(reference))
+            {
+                throw new ArgumentException("Enter the operator and the source of the confirmation.");
+            }
+            ValidatePayload(request);
+            var wire = Deserialize(request);
+            var cardPayments = (wire.Doc.Payments ?? new Payment[0]).Where(IsCardPayment).ToArray();
+            var evidence = new XElement("ManualSamtecReconciliation");
+            evidence.SetAttributeValue("InvoiceUID", request.Document.DocumentId);
+            evidence.SetAttributeValue("AttemptId", request.AttemptId);
+            evidence.SetAttributeValue("RequestSha256", request.PayloadSha256);
+            evidence.SetAttributeValue("RecordedBy", operatorName);
+            var samtec = new XElement("Samtec");
+            samtec.SetAttributeValue("Result", "NotSigned");
+            samtec.SetElementValue("Reference", reference);
+            evidence.Add(samtec);
+            foreach (var payment in cardPayments)
+            {
+                var pos = new XElement("POS");
+                pos.SetElementValue("Reference", reference);
+                pos.SetAttributeValue("TerminalId", payment.EftposTID);
+                pos.SetAttributeValue("AmountEUR", payment.Value);
+                pos.SetAttributeValue("Result", "NoCharge");
+                evidence.Add(pos);
+            }
+            var response = evidence.ToString(SaveOptions.DisableFormatting);
+            var diagnostic = cardPayments.Length == 0 ? ConfirmedUnsignedDiagnostic : OperatorReconciliationDiagnostic;
+            return FiscalSigningResult.Rejected(request.AttemptId, response, diagnostic);
+        }
+
+        private static bool IsCardPayment(Payment payment)
+        {
+            return payment.Type == 1;
+        }
+
+        private static bool MatchesRecordedOperatorReconciliation(FiscalSigningRequest request, string recordedResponse)
+        {
+            // This audit record is only recognized during local recovery. A live
+            // Samtec reply still goes through the device JSON parser.
+            if (!recordedResponse.StartsWith("<ManualSamtecReconciliation ", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var evidence = XElement.Parse(recordedResponse);
+            string recordedInvoiceUid = (string)evidence.Attribute("InvoiceUID");
+            string recordedAttemptId = (string)evidence.Attribute("AttemptId");
+            string recordedRequestHash = (string)evidence.Attribute("RequestSha256");
+            string recordedBy = (string)evidence.Attribute("RecordedBy");
+            Guid invoiceUid;
+            Guid attemptId;
+            if (evidence.Name != "ManualSamtecReconciliation" ||
+                !Guid.TryParse(recordedInvoiceUid, out invoiceUid) ||
+                invoiceUid != request.Document.DocumentId ||
+                !Guid.TryParse(recordedAttemptId, out attemptId) ||
+                attemptId != request.AttemptId ||
+                !string.Equals(recordedRequestHash, request.PayloadSha256, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(recordedBy))
+            {
+                return false;
+            }
+
+            var samtec = evidence.Element("Samtec");
+            string samtecReference = (string)samtec?.Element("Reference");
+            if ((string)samtec?.Attribute("Result") != "NotSigned" ||
+                string.IsNullOrWhiteSpace(samtecReference))
+            {
+                return false;
+            }
+
+            var wire = Deserialize(request);
+            var cards = (wire.Doc.Payments ?? new Payment[0]).Where(IsCardPayment).ToArray();
+            var terminals = evidence.Elements("POS").ToArray();
+            if (cards.Length != terminals.Length) return false;
+            for (int i = 0; i < cards.Length; i++)
+            {
+                var pos = terminals[i];
+                string terminalId = (string)pos.Attribute("TerminalId");
+                string recordedAmount = (string)pos.Attribute("AmountEUR");
+                string posReference = (string)pos.Element("Reference");
+                decimal amount;
+                if ((string)pos.Attribute("Result") != "NoCharge" || string.IsNullOrWhiteSpace(posReference) ||
+                    !string.Equals(terminalId, cards[i].EftposTID as string, StringComparison.Ordinal) ||
+                    !decimal.TryParse(recordedAmount, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out amount) ||
+                    amount != cards[i].Value) return false;
+            }
+            return true;
+        }
+
+        public static SamtecFuelQuantityAdjustment ReviewFuelQuantity(FiscalSigningRequest request)
+        {
+            if (request == null || request.PayloadFormat != FuelSummaryFormat || request.Scope.SignerKey != Key)
+            {
+                return null;
+            }
+            var wire = Deserialize(request);
+            var lines = wire.Doc?.TransactionLines;
+            if (wire.InputType != 1 || lines == null || lines.Length != 1 || lines[0].FuelCode <= 0 || lines[0].MeasurementUnit != 3)
+            {
+                return null;
+            }
+            var line = lines[0];
+            return SamtecFuelQuantityAdjustment.Calculate(line.SaleQty, line.ItemAmount, line.GrossAmount);
+        }
+
+        public static FiscalSigningRequest ApplyReviewedFuelQuantity(FiscalSigningRequest request, decimal reviewedQuantity)
+        {
+            var adjustment = ReviewFuelQuantity(request);
+            if (adjustment == null || adjustment.ProposedQuantity != reviewedQuantity)
+            {
+                throw new InvalidOperationException("Η προτεινόμενη ποσότητα σήμανσης άλλαξε. Ελέγξτε ξανά το αίτημα.");
+            }
+            var wire = Deserialize(request);
+            wire.Doc.TransactionLines[0].SaleQty = reviewedQuantity;
+            return Prepare(request.Document, request.Scope, wire, FuelSummaryFormat);
+        }
+
         // A definitive rejection permits a new attempt. Reconcile an immutable
         // request by folding its final gross amount into the VAT-inclusive item
         // amount while preserving the saved physical quantity.
         public static FiscalSigningRequest CorrectLineAmountsForRetry(FiscalSigningRequest rejected)
         {
-            if (rejected == null || rejected.PayloadFormat != Format || rejected.Scope.SignerKey != Key)
+            if (rejected == null || (rejected.PayloadFormat != Format && rejected.PayloadFormat != FuelSummaryFormat) || rejected.Scope.SignerKey != Key)
                 throw new ArgumentException("A saved Samtec signing request is required.");
             var wire = Deserialize(rejected);
+            if (rejected.PayloadFormat == FuelSummaryFormat)
+            {
+                return Prepare(rejected.Document, rejected.Scope, wire, FuelSummaryFormat);
+            }
             foreach (var line in wire.Doc?.TransactionLines ?? new Transactionline[0])
             {
                 decimal gross = Math.Abs(line.GrossAmount);
@@ -457,8 +660,10 @@ namespace Exedron.Invoicing.Adapters.Samtec
             }
             return null;
         }
-        private static bool ValidSignature(string value) => !string.IsNullOrWhiteSpace(value) &&
-            value.Trim() != "-" && value.Trim() != "Sign Device A";
+        public static bool ValidSignature(string value)
+        {
+            return !string.IsNullOrWhiteSpace(value) && value.Trim() != "-" && value.Trim() != "Sign Device A";
+        }
         public void Dispose() { client.Dispose(); }
     }
 

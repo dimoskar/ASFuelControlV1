@@ -90,16 +90,19 @@ internal static partial class Program
     sealed class Gateway : System.Net.Http.HttpMessageHandler
     {
         public int Calls;
-        public bool Decline;
+        public bool Decline, Offline;
+        public int Authorizations;
         protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request,CancellationToken token)
         {
             Calls++; var value = Newtonsoft.Json.Linq.JObject.Parse(request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            if ((string)value["InputType"] == "1") Authorizations++;
+            if (Offline) throw new HttpRequestException("test gateway offline");
             var data = value["TransactionData"];
             return Task.FromResult(Reply(new Newtonsoft.Json.Linq.JObject { ["InputType"] = value["InputType"], ["TransUid"] = value["TransUid"],
                 ["Status"] = "200", ["ReplyCode"] = "00", ["EftposReplyCode"] = "200",
                 ["EFTReplyData"] = new Newtonsoft.Json.Linq.JArray(new Newtonsoft.Json.Linq.JObject { ["EftposTranId"] = "txn-1",
                     ["TransactionData"] = new Newtonsoft.Json.Linq.JObject { ["TID"] = "TID-1", ["Approved"] = !Decline, ["Voided"] = false,
-                        ["Amount"] = 12400, ["TxnType"] = data["TxnType"], ["PaymentType"] = data["PaymentType"], ["CustomerReference"] = value["TransUid"] } }) }.ToString()));
+                        ["Amount"] = 12400, ["TxnType"] = (int?)data?["TxnType"] ?? 0, ["PaymentType"] = (int?)data?["PaymentType"] ?? 0, ["CustomerReference"] = value["TransUid"] } }) }.ToString()));
         }
     }
     static InvoiceWorkflowService Workflow(Http http, Printer printer, Action<Guid,InvoiceWorkflowResult> project = null,
@@ -109,14 +112,243 @@ internal static partial class Program
             new FiscalSigningService(database,s => signer), new FiscalPrintService(database,printer),
             render ?? ((s,r) => Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(s.PrintContent) + " MARK=" + r.Mark)), project ?? ((id,r) => {}), currentConnection,myDiesel);
     static FiscalOperationRecord[] Prints(Guid id) { using(var lease = database.EnterInvoice(id)) return new SqlFiscalOperationStore(database).Load(lease,true).ToArray(); }
+    static void RetryReviewedFuelSummary()
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        var document = new FiscalDocumentReference(FiscalDocumentKind.Invoice, id);
+        var scope = new FiscalSigningScope(SamtecFiscalSigner.Key, "fuel-device", FiscalEnvironment.Test, "000000000", 0);
+        var wire = SamtecRequestBuilder.Create(document, "two fuel sales", 165);
+        wire.Doc.InvoiceDetails.InvoiceNo = "497";
+        wire.Doc.InvoiceDetails.InvoiceTotal = 2469.13f;
+        wire.Doc.TransactionLines = new[] { new Transactionline { FuelCode = 20, MeasurementUnit = 3,
+            ItemAmount = 1.23456m, SaleQty = 2000m, GrossAmount = 2469.13m, NetAmount = 1991.23m, VatAmount = 477.90m } };
+        wire.Doc.Payments = new[] { new Payment { Type = 5, Value = 2469.13m } };
+        var original = SamtecFiscalSigner.Prepare(document, scope, wire, SamtecFiscalSigner.FuelSummaryFormat);
+        source.Snapshot = new InvoiceWorkflowSnapshot { InvoiceId = id, Signing = original, PrintDestination = "printer",
+            PrintFormat = "test/v1", PrintContent = original.Payload };
+        var signer = new RejectThenSign();
+        var http = new Http(id, InvoiceProviderCatalog.MyDataKey);
+        var printer = new Printer();
+        var workflow = Workflow(http, printer, signer: signer);
+        var rejected = workflow.Process(id, source, false);
+        Equal("Rejected", rejected.FiscalState);
+        var signingStore = new SqlFiscalSigningStore(database);
+        using (var lease = database.EnterInvoice(id))
+        {
+            var before = signingStore.Load(lease).Single();
+            var review = SamtecFiscalSigner.ReviewFuelQuantity(before.Request);
+            long revision = before.Revision;
+            string hash = original.PayloadSha256;
+            Guid attemptId = before.Request.AttemptId;
+            var quantity = review.ProposedQuantity;
+            void StaleReview()
+            {
+                workflow.ProcessReviewedFuelQuantity(id, attemptId, revision + 1, hash, quantity);
+            }
+            void ReviewedRetry()
+            {
+                workflow.ProcessReviewedFuelQuantity(id, attemptId, revision, hash, quantity);
+            }
+            Throws(StaleReview);
+            ReviewedRetry();
+            Throws(ReviewedRetry);
+            var attempts = signingStore.Load(lease);
+            Equal(2, attempts.Count);
+            Equal(FiscalSigningState.Signed, attempts[1].State);
+            var expected = SamtecFiscalSigner.ApplyReviewedFuelQuantity(original, quantity);
+            Equal(expected.PayloadSha256, attempts[1].Request.PayloadSha256);
+            Equal(original.PayloadSha256, attempts[0].Request.PayloadSha256);
+            Equal(2, signer.Calls);
+        }
+    }
+
+    static void ResendConfirmedUnsignedCredit()
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        var document = new FiscalDocumentReference(FiscalDocumentKind.Invoice, id);
+        var scope = new FiscalSigningScope(SamtecFiscalSigner.Key, "original-device", FiscalEnvironment.Test, "000000000", 0);
+        var wire = SamtecRequestBuilder.Create(document, "saved invoice", 222);
+        wire.Doc.InvoiceDetails.InvoiceNo = "9259";
+        wire.Doc.InvoiceDetails.InvoiceTotal = 87.01f;
+        wire.Doc.TransactionLines = new[] { new Transactionline { ItemAmount = 87.01m, SaleQty = 1, NetAmount = 70.17m, VatAmount = 16.84m, GrossAmount = 87.01m } };
+        var payment = new Payment { Type = 1, Value = 87.01m, EftposTID = "POS-1" };
+        wire.Doc.Payments = new[] { payment };
+        var original = SamtecFiscalSigner.Prepare(document, scope, wire);
+        payment.Type = 5;
+        payment.EftposTID = null;
+        var credit = SamtecFiscalSigner.Prepare(document, scope, wire);
+        var snapshot = new InvoiceWorkflowSnapshot { InvoiceId = id, Signing = credit, PrintDestination = "printer",
+            PrintFormat = "test/v1", PrintContent = credit.Payload };
+        var signer = new Signer(SamtecFiscalSigner.Key);
+        var signingStore = new SqlFiscalSigningStore(database);
+        var now = DateTime.UtcNow;
+        using (var lease = database.EnterInvoice(id))
+        {
+            var snapshots = new SqlInvoiceWorkflowStore(database);
+            string json = JsonConvert.SerializeObject(snapshot);
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            snapshots.Save(lease, bytes);
+            var prepared = signingStore.Begin(lease, original, now);
+            var sending = new FiscalSigningAttempt(original, FiscalSigningState.Signing, 1, now, now);
+            signingStore.Save(lease, prepared.Revision, sending);
+            var unknown = FiscalSigningResult.Unknown(original.AttemptId, null, "interrupted");
+            var interrupted = new FiscalSigningAttempt(original, FiscalSigningState.Unknown, 2, now, now, unknown);
+            signingStore.Save(lease, sending.Revision, interrupted);
+        }
+        IFiscalSigner ResolveSigner(FiscalSigningScope signingScope)
+        {
+            return signer;
+        }
+        var service = new FiscalSigningService(database, ResolveSigner);
+        var confirmed = service.ConfirmSamtecUnsigned(document, original.AttemptId, 2, "operator", "Device and POS journals");
+        Equal(FiscalSigningState.Rejected, confirmed.State);
+        var http = new Http(id, InvoiceProviderCatalog.MyDataKey);
+        var printer = new Printer();
+        var workflow = Workflow(http, printer, signer: signer);
+        var paused = workflow.ProcessAutomatic(id, source, false, retryRejected: true);
+        Equal("Rejected", paused.FiscalState);
+        Equal(0, signer.Calls);
+        var result = workflow.Process(id, source, false, retryRejected: true);
+        Check(result.Accepted, "Manual resend did not complete");
+        var repeated = workflow.Process(id, source, false, retryRejected: true);
+        Check(repeated.Accepted, "Second click did not reuse the signature");
+        Equal(0, source.Loads);
+        Equal(1, signer.Calls);
+        using (var lease = database.EnterInvoice(id))
+        {
+            var attempts = signingStore.Load(lease);
+            Equal(2, attempts.Count);
+            Equal(original.AttemptId, attempts[0].Request.AttemptId);
+            Equal(FiscalSigningState.Rejected, attempts[0].State);
+            var sent = attempts[1].Request;
+            Equal(credit.PayloadSha256, sent.PayloadSha256);
+            Equal(id, sent.Document.DocumentId);
+            Equal(scope.DeviceId, sent.Scope.DeviceId);
+        }
+    }
+
+    static void SavedIlydaPrintUrl()
+    {
+        Guid id = Guid.NewGuid();
+        const string url = "https://vs.gr/iv/invoice/download/test";
+        const string qr = "https://mydatapi.aade.gr/example";
+        var saved = new ASFuelControl.Data.MyDataInvoice { InvoiceId = id, Mark = 123, Uid = "internal-id", ProviderUrl = url };
+        var response = new Exedron.Invoicing.Core.Models.InvoiceResponse { Mark = "123", Uid = "uid", ProviderInvoiceId = "internal-id",
+            VerificationHash = "hash", QrCodeUrl = qr };
+        var route = Route(InvoiceProviderCatalog.DirectIlydaKey);
+        var snapshot = new InvoiceWorkflowSnapshot { InvoiceId = id, Provider = route };
+        var otherId = Guid.NewGuid();
+        SharedInvoicePrinting.RestoreIlydaProviderUrl(otherId, saved, response);
+        Equal(null, response.ProviderUrl);
+        saved.Mark = 456;
+        SharedInvoicePrinting.RestoreIlydaProviderUrl(id, saved, response);
+        Equal(null, response.ProviderUrl);
+        saved.Mark = 123;
+        saved.Uid = "unrelated";
+        void RestoreConflictingUrl()
+        {
+            SharedInvoicePrinting.RestoreIlydaProviderUrl(id, saved, response);
+        }
+        Throws(RestoreConflictingUrl);
+        Equal(null, response.ProviderUrl);
+        saved.Uid = "internal-id";
+        SharedInvoicePrinting.RestoreIlydaProviderUrl(id, saved, response);
+        Equal(url, response.ProviderUrl);
+        Equal(qr, response.QrCodeUrl);
+        string footer = SharedInvoicePrinting.Footer(snapshot, response);
+        Check(footer.Contains(url), "Thermal provider URL missing");
+        string line = SharedInvoicePrinting.LaserFiscalLine(snapshot, response);
+        Check(line.Contains("123"), "Laser footer failed to render");
+        saved.ProviderUrl = "https://example.invalid/another";
+        SharedInvoicePrinting.RestoreIlydaProviderUrl(id, saved, response);
+        Equal(url, response.ProviderUrl);
+    }
+
+    static void PrintExternalIdConflict()
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        using (var lease = database.EnterInvoice(id))
+        {
+            source.Prepare(lease);
+        }
+        source.Snapshot.Provider = Route(InvoiceProviderCatalog.ITimologiaKey);
+        var http = new Http(id, InvoiceProviderCatalog.ITimologiaKey);
+        HttpResponseMessage DuplicatePost(string payload)
+        {
+            return Reply("{\"message\":\"The ext system id has already been taken.\"}", 422);
+        }
+        http.InvoicePost = DuplicatePost;
+        var printer = new Printer();
+        var workflow = Workflow(http, printer);
+        var completed = workflow.Process(id, source, true);
+        Equal("Accepted", completed.FiscalState);
+        Equal("900010", completed.Response.Mark);
+        Equal("PROVIDER-SIGNATURE", completed.Response.InvoiceSignature);
+        workflow.Process(id, null, true);
+        Equal(1, http.Posts);
+        Equal(1, http.Gets);
+        Equal(1, printer.Calls);
+    }
+
+    static void PrintRecoveredTimologiaDuplicate()
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        using (var lease = database.EnterInvoice(id))
+        {
+            source.Prepare(lease);
+        }
+        source.Snapshot.Provider = Route(InvoiceProviderCatalog.ITimologiaKey);
+        var http = new Http(id, InvoiceProviderCatalog.ITimologiaKey);
+        HttpResponseMessage UnconfirmedPost(string payload)
+        {
+            return Reply("{}", 500);
+        }
+        HttpResponseMessage Lookup()
+        {
+            string body = "{\"data\":{\"ext_system_id\":\"" + id.ToString("N") +
+                "\",\"web_view\":\"https://example.invalid/qr\",\"transmission_messages\":[" +
+                "{\"code\":0,\"message\":\"Call to a member function getBody() on null\"}," +
+                "{\"code\":409,\"message\":\"228 duplicate at myData - MARK: 400015956253884 UID: 5E09DA750AD7E851C5A19D1001237FD434ABAFE4 " +
+                "AUTHENTICATION_CODE: A123456789B123456789C123456789D123456789\"}]}}";
+            return Reply(body);
+        }
+        http.InvoicePost = UnconfirmedPost;
+        http.Lookup = Lookup;
+        var printer = new Printer();
+        var workflow = Workflow(http, printer);
+        var first = workflow.Process(id, source, true);
+        Equal("Unknown", first.FiscalState);
+        Equal(0, printer.Calls);
+        var submissions = Service(http);
+        var recovered = submissions.Recover(id);
+        Equal("Accepted", recovered.State);
+        var completed = workflow.Process(id, null, true);
+        Equal("Accepted", completed.FiscalState);
+        string printed = Encoding.UTF8.GetString(printer.Bytes);
+        Equal("original invoice MARK=400015956253884", printed);
+        workflow.Process(id, null, true);
+        Equal(1, printer.Calls);
+        Equal(1, http.Posts);
+        Equal(1, http.Gets);
+    }
+
     static void WorkflowTests()
     {
+        Test("iTimologia HTTP 422 external ID conflict recovers and prints during issuance", PrintExternalIdConflict);
+        Test("recovered iTimologia duplicate prints once without another invoice POST", PrintRecoveredTimologiaDuplicate);
+        Test("Ilyda printing restores the separate URL only for matching saved fiscal evidence", SavedIlydaPrintUrl);
         Test("provider URL projection does not overwrite the verification hash", () => {
             var row = new ASFuelControl.Data.MyDataInvoice { VerificationHash = "verification-hash" };
             row.ProviderUrl = "https://provider.invalid/invoices/123";
             Equal("verification-hash",row.VerificationHash);
             Equal("https://provider.invalid/invoices/123",row.ProviderUrl);
         });
+        Test("pre-update failed GBridge lookups skip the first automatic poll after upgrade", ExistingUnconfirmedPosHistory);
+        Test("automatic transmission skips repeated unknown POS outcomes while manual recovery remains available", RepeatedPosErrorsAwaitOperator);
         Test("explicit workflow resume retries a declined POS payment and shows its reason", () => {
             var source = new WorkflowSource(); source.Source.Invoice.PaymentType = 2;
             using(var lease = database.EnterInvoice(source.Source.Id)) source.Prepare(lease);
@@ -1231,6 +1463,8 @@ internal static partial class Program
             Equal(1, signer.Calls);
             Equal(1, http.Posts);
         });
+        Test("a reviewed fuel quantity retries only the rejected attempt once", RetryReviewedFuelSummary);
+        Test("confirmed unsigned invoice resends the saved credit bytes once after restart", ResendConfirmedUnsignedCredit);
         Test("definitive Samtec rejection regenerates a recalculated workflow before retry", () => {
             var source = new WorkflowSource(); var id = source.Source.Id;
             var scope = new FiscalSigningScope(SamtecFiscalSigner.Key,"device-v1",FiscalEnvironment.Test,"000000000",0);
@@ -1408,6 +1642,8 @@ internal static partial class Program
             Equal(1,http.Posts); Equal(0,printer.Calls);
         });
         NumberingTests();
+        Test("catalog direct myDATA submits a previously printed fiscal signature exactly once", CatalogSignedMyData);
+        Test("catalog direct myDATA preserves a legacy card invoice signature without a POS charge", CatalogLegacySignedMyData);
         IssueDateReissueTests();
         PaymentMethodChangeTests();
         DispatchDateRecoveryStoreTests();
@@ -1459,6 +1695,87 @@ internal static partial class Program
             });
         }
     }
+    static void CatalogSignedMyData()
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        using (var lease = database.EnterInvoice(id)) source.Prepare(lease);
+        var route = source.Snapshot.Provider;
+        source.Snapshot.Provider = null;
+        var document = new FiscalDocumentReference(FiscalDocumentKind.Invoice, id);
+        var scope = new FiscalSigningScope("fake", "device-v1", FiscalEnvironment.Test, "000000000", 0);
+        var payload = Encoding.UTF8.GetBytes("signed bytes");
+        source.Snapshot.Signing = new FiscalSigningRequest(Guid.NewGuid(), document, scope, "fake/v1", payload);
+        var printer = new Printer();
+        var signer = new Signer();
+        var http = new Http(id, InvoiceProviderCatalog.MyDataKey);
+        var engine = Workflow(http, printer, signer: signer);
+        engine.Process(id, source);
+        Equal(1, printer.Calls);
+        Equal(0, http.Posts);
+        using (var lease = database.EnterInvoice(id))
+        {
+            var store = new SqlInvoiceWorkflowStore(database);
+            byte[] original = store.Load(lease);
+            source.Snapshot.Provider = route;
+            source.Snapshot.SignedMyData = new SignedMyDataApproval { AdministratorId = Guid.NewGuid(), Signature = "real-signature" };
+            InvoiceWorkflowService.ValidateSignedMyData(source.Snapshot, id);
+            string json = JsonConvert.SerializeObject(source.Snapshot);
+            byte[] updated = Encoding.UTF8.GetBytes(json);
+            store.AttachSignedMyData(lease, original, updated, source.Snapshot.SignedMyData.Signature);
+        }
+        var sent = engine.Process(id, null, false);
+        Equal("900010", sent.Response.Mark);
+        Equal("real-signature", sent.Response.InvoiceSignature);
+        engine.Process(id, null, false);
+        Equal(1, http.Posts);
+        Equal(1, signer.Calls);
+        Equal(1, printer.Calls);
+        var copy = engine.Process(id, null, true, "operator copy");
+        Equal("900010", copy.Response.Mark);
+        Equal(2, printer.Calls);
+        Equal(1, http.Posts);
+    }
+
+    static void CatalogLegacySignedMyData()
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        using (var lease = database.EnterInvoice(id)) source.Prepare(lease);
+        source.Snapshot.Invoice.Invoice.PaymentType = InvoicePaymentType.Card;
+        var approval = new SignedMyDataApproval { AdministratorId = Guid.NewGuid(), Signature = "Sign Device A" };
+        source.Snapshot.SignedMyData = approval;
+        void ValidateSigned()
+        {
+            InvoiceWorkflowService.ValidateSignedMyData(source.Snapshot, id);
+        }
+        Throws(ValidateSigned);
+        approval.Signature = "legacy fiscal signature";
+        ValidateSigned();
+        using (var lease = database.EnterInvoice(id))
+        {
+            string json = JsonConvert.SerializeObject(source.Snapshot);
+            byte[] updated = Encoding.UTF8.GetBytes(json);
+            var store = new SqlInvoiceWorkflowStore(database);
+            void Register()
+            {
+                store.AttachSignedMyData(lease, null, updated, approval.Signature);
+            }
+            Throws(Register);
+            Execute(connection, "INSERT dbo.Invoice(InvoiceId,InvoiceTypeId,Number,TransactionDate,InvoiceSignature) " +
+                "VALUES('" + id + "',NEWID(),42,'20261015','legacy fiscal signature');");
+            Register();
+        }
+        var http = new Http(id, InvoiceProviderCatalog.MyDataKey);
+        var printer = new Printer();
+        var engine = Workflow(http, printer);
+        var sent = engine.Process(id, null, false);
+        Equal("900010", sent.Response.Mark);
+        Equal(approval.Signature, sent.Response.InvoiceSignature);
+        Equal(0, printer.Calls);
+        Equal(1, http.Posts);
+    }
+
     static void NumberingTests()
     {
         Execute(connection,"CREATE TABLE dbo.InvoiceType(InvoiceTypeId uniqueidentifier PRIMARY KEY,LastNumber int NOT NULL,DefaultSeries nvarchar(255)); CREATE TABLE dbo.Invoice(InvoiceId uniqueidentifier PRIMARY KEY,InvoiceTypeId uniqueidentifier NOT NULL,Number int NOT NULL,Series nvarchar(255),TransactionDate datetime NOT NULL,IsPrinted bit NULL,InvoiceSignature nvarchar(max) NULL,QRCodeData nvarchar(max) NULL,PaymentType int NULL); CREATE TABLE dbo.InvoiceLine(InvoiceId uniqueidentifier); CREATE TABLE dbo.MyDataInvoice(InvoiceId uniqueidentifier,Mark bigint NULL);");
@@ -1754,8 +2071,254 @@ internal static partial class Program
             return Reply("{\"invoiceMarking\":null,\"errors\":[{\"code\":\"ER-30\",\"fatal\":true,\"message\":\"invoiceIssueDate must be current date\"}]}", 422);
         }
     }
+    static void ExistingUnconfirmedPosHistory()
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        source.Source.Invoice.PaymentType = 2;
+        var route = Route(InvoiceProviderCatalog.ITimologiaKey);
+        var workflowStore = new SqlInvoiceWorkflowStore(database);
+        using (var lease = database.EnterInvoice(id))
+        {
+            var snapshot = source.Prepare(lease);
+            snapshot.Provider = route;
+            snapshot.Payment = new PaymentRoute(route, "http://gateway.invalid:1234", "TID-1");
+            string saved = JsonConvert.SerializeObject(snapshot);
+            var payload = Encoding.UTF8.GetBytes(saved);
+            workflowStore.Save(lease, payload);
+            var payments = new SqlProviderPaymentStore(database, "test scope");
+            var request = new ProviderPaymentAttemptRequest { InvoiceId = id, Gateway = "GBridge", InvoiceProvider = route.ProviderKey,
+                ProviderId = 34, Amount = 113m, AmountMinorUnits = 11300, TerminalId = "TID-1" };
+            var attempt = payments.GetOrCreate(request);
+            var signature = new ProviderPaymentSignature { ProviderInput = "signed input", ProviderSignature = "signature" };
+            payments.SaveSignature(attempt.Id, signature);
+            payments.MarkPending(attempt.Id);
+            payments.MarkFailure(attempt.Id, "Unknown", "Unknown", "unconfirmed");
+            // Reproduce the pre-upgrade projection without the new counter.
+            var history = new SqlFiscalHistoryStore(database);
+            var records = history.Load(lease, FiscalJournalFamily.Payment);
+            var record = records.Single();
+            var oldSnapshot = Newtonsoft.Json.Linq.JObject.Parse(record.SnapshotJson);
+            oldSnapshot.Remove("UnconfirmedOutcomes");
+            string sql = "UPDATE dbo.FiscalAttemptRevision SET SnapshotJson = N'" + oldSnapshot.ToString(Formatting.None) +
+                "' WHERE AttemptId='" + attempt.Id + "' AND Revision=" + record.Revision;
+            Execute(connection, sql);
+            var logger = new SqlEvidenceLogger(database);
+            for (int i = 0; i < 3; i++)
+            {
+                foreach (string input in new[] { "4", "3" })
+                {
+                    var exchange = new PaymentGatewayEvent { InputType = input, TransactionUid = attempt.TransactionUid,
+                        ErrorCode = "HttpRequestException", StartedUtc = DateTime.UtcNow, CompletedUtc = DateTime.UtcNow };
+                    logger.Record(exchange);
+                }
+            }
+        }
+        var http = new Http(id, route.ProviderKey);
+        var workflow = Workflow(http, new Printer());
+        var paused = workflow.ProcessAutomatic(id, source, false);
+        Equal(InvoiceWorkflowService.ManualPaymentRecoveryMessage, paused.Response.Errors.Single());
+        Equal(0, http.Calls);
+    }
+
+    static void RepeatedPosErrorsAwaitOperator()
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        source.Source.Invoice.PaymentType = 2;
+        using (var lease = database.EnterInvoice(id)) source.Prepare(lease);
+        var route = Route(InvoiceProviderCatalog.ITimologiaKey);
+        source.Snapshot.Provider = route;
+        source.Snapshot.Payment = new PaymentRoute(route, "http://gateway.invalid:1234", "TID-1");
+        var http = new Http(id, route.ProviderKey);
+        var gateway = new Gateway { Offline = true };
+        var credentials = new Credentials();
+        HttpMessageHandler Provider(ProviderRoute unused)
+        {
+            return http;
+        }
+        HttpMessageHandler Terminal(PaymentRoute unused)
+        {
+            return gateway;
+        }
+        var payments = new ProviderPaymentService(database, credentials, Provider, Terminal);
+        var providers = Service(http, credentials);
+        var printer = new FiscalPrintService(database, new Printer());
+        byte[] Render(InvoiceWorkflowSnapshot snapshot, Exedron.Invoicing.Core.Models.InvoiceResponse response)
+        {
+            return snapshot.PrintContent;
+        }
+        void Project(Guid invoiceId, InvoiceWorkflowResult result)
+        {
+        }
+        var workflow = new InvoiceWorkflowService(database, providers, payments, null, printer, Render, Project);
+        for (int i = 0; i < 3; i++)
+        {
+            int previousCalls = gateway.Calls;
+            var attempt = workflow.ProcessAutomatic(id, source, false);
+            Equal("Unknown", attempt.PaymentState);
+            Check(gateway.Calls > previousCalls, "expected a lookup before the limit");
+        }
+        int callsAtLimit = gateway.Calls;
+        for (int i = 0; i < 2; i++)
+        {
+            var paused = workflow.ProcessAutomatic(id, source, false);
+            Equal(InvoiceWorkflowService.ManualPaymentRecoveryMessage, paused.Response.Errors.Single());
+            Equal(callsAtLimit, gateway.Calls);
+            Equal(0, http.Posts);
+        }
+        var other = new WorkflowSource();
+        var otherHttp = new Http(other.Source.Id, InvoiceProviderCatalog.MyDataKey);
+        var independent = Workflow(otherHttp, new Printer());
+        var otherResult = independent.ProcessAutomatic(other.Source.Id, other, false);
+        Check(otherResult.Accepted, "another invoice must still issue");
+
+        gateway.Offline = false;
+        var recovered = payments.Recover(id);
+        Equal("Approved", recovered.Payment.State);
+        Equal(0, http.Posts);
+        var issued = workflow.ProcessAutomatic(id, source, false);
+        Check(issued.Accepted, "automatic issuance should resume after manual recovery");
+        Equal(1, http.Posts);
+        Equal(1, gateway.Authorizations);
+    }
+
+    static void PosErrorPaymentChange(string failure, string lateResponse)
+    {
+        var source = new WorkflowSource();
+        Guid id = source.Source.Id;
+        Guid type = Guid.NewGuid();
+        string sql = "INSERT dbo.InvoiceType VALUES('" + type + "',1,'P'); " +
+            "INSERT dbo.Invoice(InvoiceId,InvoiceTypeId,Number,Series,TransactionDate,PaymentType) VALUES('" +
+            id + "','" + type + "',1,'P','20261104',2);";
+        Execute(connection, sql);
+        string providerKey = failure == "SignaturePending" ? InvoiceProviderCatalog.DirectIlydaKey : InvoiceProviderCatalog.ITimologiaKey;
+        var route = Route(providerKey);
+        var http = new Http(id, route.ProviderKey);
+        var printer = new Printer();
+        var workflow = Workflow(http, printer);
+        using (var lease = database.EnterInvoice(id))
+        {
+            var workflows = new SqlInvoiceWorkflowStore(database);
+            var payments = new SqlProviderPaymentStore(database, "test/pos");
+            var request = new ProviderPaymentAttemptRequest
+            {
+                InvoiceId = id, Gateway = "GBridge", InvoiceProvider = route.ProviderKey, ProviderId = 34,
+                Amount = 113m, AmountMinorUnits = 11300, TerminalId = "12345678"
+            };
+            var attempt = payments.GetOrCreate(request);
+            var signature = new ProviderPaymentSignature { ProviderInput = "test input", ProviderSignature = "test signature" };
+            if (failure == "SignaturePending")
+            {
+                payments.MarkSignaturePending(attempt.Id);
+                var sessions = new SqlIlydaPosStore(database);
+                var session = new IlydaPosSession { Id = Guid.NewGuid(), InvoiceId = id, TestMode = true,
+                    IssuerVat = "000000000", Endpoint = "https://provider.invalid/sign", RequestJson = "{}", State = "Requesting" };
+                sessions.Save(session);
+                session.State = "Unknown";
+                sessions.Save(session);
+            }
+            else if (failure == "Failed") payments.MarkFailure(attempt.Id, failure, "SignatureError", "fixture");
+            else
+            {
+                payments.SaveSignature(attempt.Id, signature);
+                payments.MarkPending(attempt.Id);
+                payments.MarkFailure(attempt.Id, failure, "GatewayError", "fixture");
+            }
+            var logger = new SqlEvidenceLogger(database);
+            var offline = new PaymentGatewayEvent { TransactionUid = attempt.TransactionUid, InputType = "4",
+                ErrorCode = "HttpRequestException", CompletedUtc = DateTime.UtcNow, StartedUtc = DateTime.UtcNow };
+            logger.Record(offline);
+            var original = Encoding.UTF8.GetBytes("{}");
+            workflows.Save(lease, original);
+            var candidate = workflows.PaymentChangeCandidate(lease);
+            Equal<Guid?>(attempt.Id, candidate);
+            var snapshot = source.Prepare(lease);
+            snapshot.Provider = route;
+            var audit = new InvoicePaymentMethodChange { PreviousPaymentType = 2, PaymentType = 1,
+                ChangedBy = "test operator", ChangedUtc = DateTime.UtcNow, PaymentChangeAttemptId = attempt.Id };
+            snapshot.PaymentMethodChanges = new List<InvoicePaymentMethodChange> { audit };
+            string json = JsonConvert.SerializeObject(snapshot);
+            var replacement = Encoding.UTF8.GetBytes(json);
+            void Confirm()
+            {
+                workflows.ChangePaymentMethod(lease, original, replacement, 2, 1, candidate, audit.ChangedBy);
+            }
+            if (lateResponse != null)
+            {
+                var received = new PaymentGatewayEvent { TransactionUid = attempt.TransactionUid, InputType = "3",
+                    ResponseJson = lateResponse, StartedUtc = DateTime.UtcNow, CompletedUtc = DateTime.UtcNow };
+                if (failure == "Mismatch")
+                {
+                    var exchange = new InvoiceRequestLog { ExchangeId = Guid.NewGuid(), InvoiceId = id,
+                        StartedUtc = DateTimeOffset.UtcNow, Integration = "GBridge" };
+                    logger.RequestStarted(exchange);
+                    var reply = new InvoiceResponseLog { ExchangeId = exchange.ExchangeId, Body = lateResponse,
+                        CompletedUtc = DateTimeOffset.UtcNow };
+                    logger.ResponseReceived(reply);
+                }
+                else logger.Record(received);
+                var blocked = workflows.PaymentChangeCandidate(lease);
+                Equal<Guid?>(null, blocked);
+                Throws(Confirm);
+                var unchanged = payments.LoadLatest(id);
+                Equal(failure, unchanged.State);
+                return;
+            }
+
+            void WithoutConfirmation()
+            {
+                workflows.ChangePaymentMethod(lease, original, replacement, 2, 1);
+            }
+            Throws(WithoutConfirmation);
+            void StaleSnapshot()
+            {
+                workflows.ChangePaymentMethod(lease, replacement, original, 2, 1, candidate, audit.ChangedBy);
+            }
+            Throws(StaleSnapshot);
+            var rolledBack = payments.LoadLatest(id);
+            Equal(failure, rolledBack.State);
+            Confirm();
+            var changed = payments.LoadLatest(id);
+            Equal(ProviderPaymentAttemptStates.Superseded, changed.State);
+            Equal(attempt.TransactionUid, changed.TransactionUid);
+            Throws(Confirm);
+            Equal(0, http.Calls);
+            var issued = workflow.Process(id, source, false);
+            Check(issued.Accepted, "cash invoice should continue after confirmed POS error");
+            workflow.Process(id, source, false);
+            Equal(1, http.Posts);
+            Equal(0, http.Signatures);
+            var history = new SqlFiscalHistoryStore(database);
+            var attempts = history.Load(lease, FiscalJournalFamily.Payment);
+            Equal(1, attempts.Count);
+        }
+    }
+
     static void PaymentMethodChangeTests()
     {
+        foreach (string state in new[] { "Unknown", "Mismatch", "Failed", "Declined", "SignaturePending" })
+        {
+            void ConfirmChangeAfterError()
+            {
+                PosErrorPaymentChange(state, null);
+            }
+            Test("operator changes POS error without payment data: " + state, ConfirmChangeAfterError);
+        }
+        void HttpJournalOnly()
+        {
+            PosErrorPaymentChange("Mismatch", "{\"EFTReplyData\":[{\"TransactionData\":{\"RRN\":\"123\"}}]}");
+        }
+        Test("HTTP journal alone preserves partial terminal results", HttpJournalOnly);
+        foreach (string response in new[] { "{\"EFTReplyData\":{\"EftposTranId\":\"123\"}}",
+            "{\"EFTReplyData\":[{\"TransactionData\":{\"Approved\":true}}]}" })
+        {
+            void LatePaymentData()
+            {
+                PosErrorPaymentChange("Unknown", response);
+            }
+            Test("payment evidence arriving after selection blocks the change", LatePaymentData);
+        }
         Test("numbered invoice without a payload can change payment method", () => {
             var type=Guid.NewGuid();var id=Guid.NewGuid();
             Execute(connection,"INSERT dbo.InvoiceType VALUES('"+type+"',1,'P'); INSERT dbo.Invoice(InvoiceId,InvoiceTypeId,Number,Series,TransactionDate,PaymentType) VALUES('"+id+"','"+type+"',1,'P','20261104',1);");
@@ -1867,6 +2430,36 @@ internal static partial class Program
         Equal(-16F, leftX);
         Equal(0F, centeredX);
         Equal(-26F, corrected);
+        // Graphics coordinates are hundredths of an inch. These page bounds
+        // already include the printer's hard-margin correction and queue offset.
+        var page = new System.Drawing.RectangleF(-16F, 0F, 300F, 600F);
+        var printable = new System.Drawing.RectangleF(0F, 0F, 268F, 600F);
+        var defaults = new ThermalJobMargins();
+        var originalBounds = defaults.Apply(page, printable);
+        Equal(page, originalBounds);
+        var asymmetric = new ThermalJobMargins(2.54m, 5.08m);
+        var inset = asymmetric.Apply(page, printable);
+        Equal(-6F, inset.Left);
+        Equal(270F, inset.Width);
+        Equal(540F, inset.Height);
+        var signed = new ThermalJobMargins(-2.54m, 2.54m);
+        var shifted = signed.Apply(page, printable);
+        Equal(-26F, shifted.Left);
+        Equal(page.Size, shifted.Size);
+        var outward = new ThermalJobMargins(-2.54m, -2.54m);
+        var shortPage = new System.Drawing.RectangleF(0F, 0F, 100F, 100F);
+        var expanded = outward.Apply(shortPage, printable);
+        Check(Math.Abs(expanded.Width - 120F) < 0.001F && expanded.Width == expanded.Height, "Negative margins may widen a page while preserving QR proportions");
+        var heightLimited = outward.Apply(page, printable);
+        Equal(page, heightLimited);
+        var sampleStrip = new System.Drawing.RectangleF(page.Left, page.Top, page.Width, 100F);
+        var sampleBounds = outward.Apply(sampleStrip, printable, page.Height);
+        Equal(heightLimited.Left, sampleBounds.Left);
+        Equal(heightLimited.Width, sampleBounds.Width);
+        string savedMargins = JsonConvert.SerializeObject(signed);
+        var loadedMargins = JsonConvert.DeserializeObject<ThermalJobMargins>(savedMargins);
+        Equal(signed.LeftMm, loadedMargins.LeftMm);
+        Equal(signed.RightMm, loadedMargins.RightMm);
         string firstKey = ThermalPrinterAlignment.OffsetKey(" POS 1 ");
         string sameKey = ThermalPrinterAlignment.OffsetKey("pos 1");
         string secondKey = ThermalPrinterAlignment.OffsetKey("POS 2");

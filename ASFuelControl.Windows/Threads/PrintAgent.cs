@@ -435,7 +435,7 @@ namespace ASFuelControl.Windows.Threads
                             report.SetSupplyNumber(invoice, myDataQrCode);
                             short invCopies = SharedInvoicingSettings.GetLaserCopiesOption();
                             System.Drawing.Printing.PrinterSettings printerSettings = CreateLegacyReportPrinterSettings(invoice, invCopies,selectedPrinter);
-                            PrintReport(report, printerSettings);
+                            PrintReport(report, printerSettings, selectedPrinter);
 
                             //report.ReportParameters["InvoiceId"].Value = invoice.InvoiceId.ToString().ToLower();
                             //report.ReportParameters["CompanyName"].Value = Data.Implementation.OptionHandler.Instance.GetOption("CompanyName");
@@ -485,7 +485,7 @@ namespace ASFuelControl.Windows.Threads
                             report.SetRestAmounts(invoice);
                             short invCopies = SharedInvoicingSettings.GetLaserCopiesOption();
                             System.Drawing.Printing.PrinterSettings printerSettings = CreateLegacyReportPrinterSettings(invoice, invCopies,selectedPrinter);
-                            PrintReport(report, printerSettings);
+                            PrintReport(report, printerSettings, selectedPrinter);
                         }
                     }
                 }
@@ -1498,7 +1498,7 @@ namespace ASFuelControl.Windows.Threads
                                 if (SharedInvoiceRuntime.Handles(invoice.InvoiceId))
                                 {
                                     SharedInvoiceRuntime.Process(invoice.InvoiceId,
-                                        automaticSamtecAmountCorrection: true);
+                                        automatic: true);
                                     continue;
                                 }
                                 lock (this.invoicesProcessed)
@@ -2118,9 +2118,9 @@ namespace ASFuelControl.Windows.Threads
                         break;
                 }
             }
-            catch(Exception ex)
+            catch (Exception) when (selectedPrinter == null)
             {
-                
+                return false;
             }
             return false;
         }
@@ -2539,6 +2539,8 @@ namespace ASFuelControl.Windows.Threads
             }
             catch (Exception ex)
             {
+                if (selectedPrinter != null)
+                    throw;
                 Logger.Instance.LogToFile("PrintToPrinter : Telerik thermal invoice",ex);
             }
         }
@@ -2673,7 +2675,7 @@ namespace ASFuelControl.Windows.Threads
                         printerSettings.Copies = invCopies;
                         if (!string.IsNullOrWhiteSpace(selectedPrinter))
                             printerSettings.PrinterName = selectedPrinter.Trim();
-                        PrintReport(report, printerSettings);
+                        PrintReport(report, printerSettings, selectedPrinter);
                     }
                 }
                 else
@@ -2702,7 +2704,7 @@ namespace ASFuelControl.Windows.Threads
                         printerSettings.Copies = invCopies;
                         if (!string.IsNullOrWhiteSpace(selectedPrinter))
                             printerSettings.PrinterName = selectedPrinter.Trim();
-                        PrintReport(report, printerSettings);
+                        PrintReport(report, printerSettings, selectedPrinter);
                     }
                 }
             }
@@ -2856,6 +2858,20 @@ namespace ASFuelControl.Windows.Threads
             List<Samtec.WebService.Models.Transactionline> transactionLines = new List<Samtec.WebService.Models.Transactionline>();
             if (!(invoice.InvoiceType.IsCancelation.HasValue && invoice.InvoiceType.IsCancelation.Value && invoice.InvoiceType.OfficialEnumerator == 215))
             {
+                var sourceLines = invoice.InvoiceLines.ToArray();
+                var summary = ASFuelControl.Invoicing.HostFiscalSigningMapper.SummarizeFuelLines(invoice, sourceLines);
+                if (summary != null)
+                {
+                    req.Doc.TransactionLines = new[] { new Samtec.WebService.Models.Transactionline
+                    {
+                        LineNo = summary.LineNo, ClassCategory = summary.ClassCategory, MeasurementUnit = summary.MeasurementUnit,
+                        Code = summary.Code, FuelCode = summary.FuelCode, Description = summary.Description,
+                        ItemAmount = summary.ItemAmount, SaleQty = summary.SaleQty, GrossAmount = summary.GrossAmount,
+                        NetAmount = summary.NetAmount, VatAmount = summary.VatAmount, VatRate = summary.VatRate,
+                        VatExCategory = summary.VatExCategory
+                    } };
+                    return;
+                }
                 int lineNo = 0;
                 foreach (var invLine in invoice.InvoiceLines)
                 {
@@ -3107,7 +3123,7 @@ namespace ASFuelControl.Windows.Threads
             req.Doc.Payments = payments.ToArray();
         }
 
-        private Samtec.WebService.Models.Request CreateInvoiceRequest(Data.Invoice invoice)
+        private Samtec.WebService.Models.Request CreateInvoiceRequest(Data.Invoice invoice, bool reportFailure = false)
         {
             try
             {
@@ -3131,7 +3147,10 @@ namespace ASFuelControl.Windows.Threads
             }
             catch (Exception ex)
             {
-                ASFuelControl.Common.Logger.Instance.Error("Message: " + ex.Message + "\r\nStackTrace" + ex.StackTrace);
+                if (reportFailure)
+                    throw;
+                string context = string.Format("InvoiceNo={0} InvoiceId={1} | {2}", invoice.Number, invoice.InvoiceId, ex);
+                ASFuelControl.Common.Logger.Instance.Error(context);
                 return null;
             }
         }
@@ -3389,34 +3408,74 @@ namespace ASFuelControl.Windows.Threads
             {
                 List<string> lines = new List<string>(this.CreateInvoiceText(db, invoice));
 
-                var req = CreateInvoiceRequest(invoice);
+                bool manualPrint = selectedPrinter != null;
+                var req = CreateInvoiceRequest(invoice, manualPrint);
                 if (req == null)
                     return;
+                if (manualPrint && invoice.InvoiceLines.Count > 1 && req.Doc.TransactionLines?.Length == 1)
+                {
+                    var line = req.Doc.TransactionLines[0];
+                    var adjustment = Exedron.Invoicing.Adapters.Samtec.SamtecFuelQuantityAdjustment.Calculate(line.SaleQty, line.ItemAmount, line.GrossAmount);
+                    if (adjustment != null)
+                    {
+                        string review = adjustment.ConfirmationText() + "\r\n\r\nΜε «Όχι» αποστέλλεται η αρχική ποσότητα.";
+                        var decision = System.Windows.Forms.MessageBox.Show(review, "Σήμανση Samtec", System.Windows.Forms.MessageBoxButtons.YesNoCancel);
+                        if (decision == System.Windows.Forms.DialogResult.Yes)
+                        {
+                            line.SaleQty = adjustment.ProposedQuantity;
+                        }
+                        else if (decision != System.Windows.Forms.DialogResult.No)
+                        {
+                            return;
+                        }
+                    }
+                }
                 req.AtxtContent = string.Join("\r\n", lines);
                 var resp = Samtec.WebService.HttpClient.CallWS(req, samtecWSUrl);
-                ASFuelControl.Common.Logger.Instance.Debug(resp.ResultCode);
-                var text = resp.ResultCode;
+                string text = resp?.ResultCode ?? "";
+                ASFuelControl.Common.Logger.Instance.Debug(text);
                 if (text.Contains("Error"))
                 {
                     if (invoiceProcessed.Contains(invoice.InvoiceId))
                         invoiceProcessed.Remove(invoice.InvoiceId);
                     if (invoicesProcessed.Contains(invoice.InvoiceId.ToString()))
                         this.invoicesProcessed.Remove(invoice.InvoiceId.ToString());
+                    if (manualPrint)
+                    {
+                        string message = "Απάντηση φορολογικού μηχανισμού: " + text;
+                        if (text.IndexOf("Wrong JSON Invoice total", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            var linesSent = req.Doc.TransactionLines;
+                            var paymentsSent = req.Doc.Payments;
+                            decimal? lineGross = linesSent?.Sum(line => line.GrossAmount);
+                            decimal? paid = paymentsSent?.Sum(payment => payment.Value);
+                            string totals = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                "InvoiceNo={0} InvoiceType={1} InputType={2} InvoiceTotal={3:R} GrossAmount(sum)={4} Payments(sum)={5}",
+                                req.Doc.InvoiceDetails.InvoiceNo, req.Doc.InvoiceDetails.InvoiceType, req.InputType,
+                                req.Doc.InvoiceDetails.InvoiceTotal, lineGross, paid);
+                            message = message + Environment.NewLine + totals;
+                        }
+                        throw new InvalidOperationException(message);
+                    }
                     return;
                 }
                 if (text.Contains("ΔΦΣΣ"))
                 {
                     //text = text.Replace("ΔΦΣΣ", "").Replace("[[", "").Replace("]]", "");
                     string[] vals = text.Split(',');
-                    sign = vals[1];
+                    sign = vals.Length > 1 ? vals[1] : "";
                     if (vals.Length > 2 && vals[2].Contains("https://"))
                     {
                         qrData = vals[2];
                     }
                 }
-                if (sign != "")
+                if (!string.IsNullOrWhiteSpace(sign))
                 {
                     ApplySign(db, sign, qrData, invoice.InvoiceId, "Invoice",selectedPrinter);
+                }
+                else if (manualPrint)
+                {
+                    throw new InvalidOperationException("Δεν επιβεβαιώθηκε η σήμανση. Ελέγξτε το ημερολόγιο του φορολογικού μηχανισμού πριν από νέα προσπάθεια.");
                 }
             }
         }
@@ -4136,7 +4195,7 @@ namespace ASFuelControl.Windows.Threads
             }
         }
 
-        private static void PrintReport(Telerik.Reporting.Report report, System.Drawing.Printing.PrinterSettings printerSettings)
+        private static void PrintReport(Telerik.Reporting.Report report, System.Drawing.Printing.PrinterSettings printerSettings, string selectedPrinter = null)
         {
             try
             {
@@ -4153,13 +4212,16 @@ namespace ASFuelControl.Windows.Threads
                 reportSource.ReportDocument = report;
                 if (string.IsNullOrWhiteSpace(printerSettings.PrinterName) || !printerSettings.IsValid)
                 {
+                    if (selectedPrinter != null)
+                        throw new InvalidOperationException("Ο επιλεγμένος εκτυπωτής δεν είναι διαθέσιμος: " + selectedPrinter);
                     PrinterSettings defPrinterSettings = new PrinterSettings();
                     printerSettings.PrinterName = defPrinterSettings.PrinterName;
                 }
                 processor.PrintReport(reportSource, printerSettings);
             }
-            catch(Exception ex)
+            catch (Exception ex) when (selectedPrinter == null)
             {
+                Logger.Instance.LogToFile("PrintReport", ex);
             }
         }
 

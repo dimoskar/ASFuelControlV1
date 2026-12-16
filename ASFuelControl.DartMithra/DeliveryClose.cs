@@ -151,6 +151,9 @@ namespace ASFuelControl.DartMithra
                 return;
             }
 
+            var nozzle = pump.Nozzles[pending.Nozzle - 1];
+            nozzle.TotalVolume = meter;
+            nozzle.LastTotalVolume = pending.Opening ?? meter;
             decimal scale = (decimal)Math.Pow(10, pump.TotalDecimalPlaces);
             bool knownOpening = pending.Opening.HasValue;
             decimal litres = knownOpening ? (meter - pending.Opening.Value) / scale : 0;

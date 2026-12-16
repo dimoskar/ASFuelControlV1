@@ -144,7 +144,7 @@ namespace ASFuelControl.Windows.UI.Forms
             if (validateLookupsAfterLoad && invoiceTypeBindingValid)
             {
                 validateLookupsAfterLoad = false;
-                ValidateEditorLookupSelections(true);
+                ValidateEditorLookupSelections(allowSavedLineWithoutSaleLink: true);
             }
         }
 
@@ -749,10 +749,10 @@ namespace ASFuelControl.Windows.UI.Forms
             if (!invoiceTypeControlLoaded || !invoiceTypeBindingValid)
                 return;
             validateLookupsAfterLoad = false;
-            ValidateEditorLookupSelections(true);
+            ValidateEditorLookupSelections(allowSavedLineWithoutSaleLink: true);
         }
 
-        private bool ValidateEditorLookupSelections(bool showMessage)
+        private bool ValidateEditorLookupSelections(bool allowSavedLineWithoutSaleLink)
         {
             var errors = new List<string>();
             var invoiceTypes = ivm.InvoiceTypes ?? new ViewModels.InvoiceTypeViewModel[0];
@@ -794,6 +794,17 @@ namespace ASFuelControl.Windows.UI.Forms
                 (editorLayout == ViewModels.InvoiceEditorLayout.Legacy &&
                     (ivm.SimplePrint || ivm.DispenserType));
 
+            bool RequiresSalePoint(ViewModels.InvoiceLineViewModel line)
+            {
+                // A numbered, stored line can have no dispensing transaction. Opening
+                // or printing it does not create one. Explicit saves still validate it.
+                bool storedWithoutPump = allowSavedLineWithoutSaleLink && ivm.Number > 0 &&
+                    line.InvoiceId == ivm.InvoiceId && line.LoadedWithoutSaleLink &&
+                    !line.SaleTransactionId.HasValue && line.CurrentDispenserId == Guid.Empty &&
+                    line.CurrentNozzleId == Guid.Empty;
+                return usesSalePoint && !storedWithoutPump;
+            }
+
             for (int index = 0; index < lines.Length; index++)
             {
                 var line = lines[index];
@@ -811,7 +822,7 @@ namespace ASFuelControl.Windows.UI.Forms
                         errors.Add(prefix + "η δεξαμενή δεν αντιστοιχεί στο επιλεγμένο καύσιμο.");
                 }
 
-                if (!usesSalePoint)
+                if (!RequiresSalePoint(line))
                     continue;
                 var dispenser = dispensers.FirstOrDefault(
                     item => item.DispenserId == line.CurrentDispenserId);
@@ -833,11 +844,11 @@ namespace ASFuelControl.Windows.UI.Forms
                     errors.Add(prefix + "το ακροσωλήνιο δεν συμφωνεί με τη συνδεδεμένη πώληση.");
             }
 
-            if (usesSalePoint && lines.Length > 0)
+            var currentLine = invoiceLinesBindingSource.Current as ViewModels.InvoiceLineViewModel;
+            if (currentLine == null)
+                currentLine = lines.FirstOrDefault();
+            if (currentLine != null && RequiresSalePoint(currentLine))
             {
-                var currentLine = invoiceLinesBindingSource.Current as ViewModels.InvoiceLineViewModel;
-                if (currentLine == null)
-                    currentLine = lines[0];
                 if (radDropDownList3 == null ||
                     !LookupValuesEqual(radDropDownList3.SelectedValue,
                         currentLine.CurrentDispenserId))
@@ -851,14 +862,9 @@ namespace ASFuelControl.Windows.UI.Forms
             var distinctErrors = errors.Distinct().ToArray();
             if (distinctErrors.Length == 0)
                 return true;
-            if (showMessage)
-            {
-                RadMessageBox.Show(
-                    "Η αποθήκευση ή έκδοση ακυρώθηκε επειδή υπάρχουν ασυνεπείς επιλογές:\r\n\r\n" +
-                    string.Join("\r\n", distinctErrors.Select(error => "• " + error)),
-                    "Έλεγχος επιλογών παραστατικού", MessageBoxButtons.OK,
-                    RadMessageIcon.Error);
-            }
+            string errorList = string.Join("\r\n", distinctErrors.Select(error => "• " + error));
+            string errorMessage = "Ελέγξτε τις παρακάτω επιλογές του παραστατικού:\r\n\r\n" + errorList;
+            RadMessageBox.Show(errorMessage, "Έλεγχος επιλογών παραστατικού", MessageBoxButtons.OK, RadMessageIcon.Error);
             return false;
         }
 
@@ -948,7 +954,7 @@ namespace ASFuelControl.Windows.UI.Forms
             pairSaveError = null;
             lookupValidationMessageShown = false;
             CommitEditorValues();
-            if (!ValidateEditorLookupSelections(true))
+            if (!ValidateEditorLookupSelections(allowSavedLineWithoutSaleLink: false))
             {
                 lookupValidationMessageShown = true;
                 return false;
@@ -1389,7 +1395,7 @@ namespace ASFuelControl.Windows.UI.Forms
             {
                 CommitEditorValues();
                 lookupValidationMessageShown = false;
-                if (!ValidateEditorLookupSelections(true))
+                if (!ValidateEditorLookupSelections(allowSavedLineWithoutSaleLink: true))
                 {
                     lookupValidationMessageShown = true;
                     return;
@@ -1483,15 +1489,21 @@ namespace ASFuelControl.Windows.UI.Forms
                         Telerik.WinControls.RadMessageBox.Show("Το επιλεγμένο Παραστατικό δεν περιέχει γραμμές παραστατικού", "Σφάλμα εκτύπωσης", MessageBoxButtons.OK, Telerik.WinControls.RadMessageIcon.Error);
                         return;
                     }
-                    string selectedPrinter;
+                    string displayedPrinter = InvoicePrintConfirmationDialog.ResolvePrinter(invoice);
+                    string printerOverride;
                     if (!InvoicePrintConfirmationDialog.Confirm(this,
                         "Θέλετε να εκτυπώσετε το επιλεγμένο Παραστατικό;",
-                        InvoicePrintConfirmationDialog.ResolvePrinter(invoice),out selectedPrinter))
+                        displayedPrinter, out printerOverride))
                         return;
-                    invoice.RecalculateInvoice();
-                    db.SaveChanges();
-                    if (invoice.InvoiceSignature == null || invoice.InvoiceSignature == "")
+                    string selectedPrinter = printerOverride ?? displayedPrinter;
+                    bool needsSignature = string.IsNullOrEmpty(invoice.InvoiceSignature);
+                    string stage = needsSignature ? "Fiscal signing and printing" : "Printing signed invoice";
+                    string printRequest = string.Format("{0} | {1} | {2} | {3}", stage, invoice.Number, invoice.InvoiceId, selectedPrinter);
+                    Logging.Logger.Instance.LogToFile("Manual invoice print", printRequest);
+                    if (needsSignature)
                     {
+                        invoice.RecalculateInvoice();
+                        db.SaveChanges();
                         Threads.PrintAgent pa = new Threads.PrintAgent();
                         pa.SignInvoice(db, invoice,selectedPrinter);
                     }
@@ -1500,8 +1512,9 @@ namespace ASFuelControl.Windows.UI.Forms
                 }
                 catch(Exception ex)
                 {
-                    Logging.Logger.Instance.LogToFile("Print", ex);
-
+                    string caption = "Print " + this.ivm.InvoiceId;
+                    RadMessageBox.Show(ex.Message, "Σφάλμα Εκτύπωσης", MessageBoxButtons.OK, RadMessageIcon.Error);
+                    Logging.Logger.Instance.LogToFile(caption, ex);
                 }
             }
         }

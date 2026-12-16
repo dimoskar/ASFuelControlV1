@@ -468,7 +468,7 @@ namespace ASFuelControl.FuelPump
             SaleCompletedArgs args = new SaleCompletedArgs(sale);
             this.SaleCompleted(this, args);
 
-            if (args.InvoiceLineId != Guid.Empty && nozzle != null && nozzle.Status == Common.Enumerators.NozzleStateEnum.LiterCheck)
+            if (!sale.ExistingSaleAcknowledged && args.InvoiceLineId != Guid.Empty && nozzle != null && nozzle.Status == Common.Enumerators.NozzleStateEnum.LiterCheck)
             {
                 foreach (VirtualDevices.VirtualTank tank in nozzle.ConnectedTanks)
                 {
@@ -478,7 +478,7 @@ namespace ASFuelControl.FuelPump
                     nozzle.Status = Common.Enumerators.NozzleStateEnum.Locked;
                 }
             }
-            if(!sale.InvalidSale)
+            if (!sale.InvalidSale && !sale.ExistingSaleAcknowledged)
                 this.Dispenser.AddSale(nozzle, sale.TotalVolume, sale.TotalPrice);
             // Failed persistence is retried asynchronously by ControllerThread. Keep
             // the sale-specific fleet context until the database commit succeeds.
@@ -1120,6 +1120,7 @@ namespace ASFuelControl.FuelPump
 
         public Guid NozzleId { set; get; }
         public decimal TotalVolumeCounter { set; get; }
+        public bool IsStartupReading { set; get; }
 
         #endregion Public Properties
     }

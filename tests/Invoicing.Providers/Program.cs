@@ -42,6 +42,11 @@ internal static class Program
     }
     static void Tests()
     {
+        Test("iTimologia external ID conflict keeps a mismatched lookup recoverable", RecoverExternalIdConflict);
+        Test("iTimologia external ID conflict permits a controlled resend after lookup confirms absence", MissingExternalIdConflict);
+        Test("saved iTimologia external ID rejection recovers on its original route", RecoverLegacyExternalIdConflict);
+        Test("iTimologia existing Unknown with wrapped 409/228 recovers printable evidence", RecoverWrappedDuplicate);
+        Test("iTimologia wrapped 409/228 protects the original through failed lookups", GuardWrappedDuplicate);
         Test("semantic JSON comparison ignores transport extras and empty optionals", () => {
             string previous = "{\"amount\":\"1.00\",\"optional\":null,\"lines\":[{\"lineNumber\":1,\"net\":\"1.00\"}]}";
             string current = "{\"amount\":1,\"optional\":\"\",\"newTransportField\":\"ignored\",\"lines\":[{\"net\":1.0,\"lineNumber\":1}]}";
@@ -727,6 +732,202 @@ internal static class Program
         });
     }
 
+    const string DuplicateUid = "5E09DA750AD7E851C5A19D1001237FD434ABAFE4";
+    const string DuplicateMark = "400015956253884";
+    const string DuplicateAuth = "A123456789B123456789C123456789D123456789";
+
+    static JObject DuplicateReply(Guid invoiceId)
+    {
+        string id = invoiceId.ToString("N");
+        var messages = new JArray
+        {
+            new JObject { ["code"] = 0, ["message"] = "Call to a member function getBody() on null" },
+            new JObject { ["code"] = "409", ["message"] = "228 duplicate at myData - MARK: " + DuplicateMark +
+                " UID: " + DuplicateUid + "\r\nAUTHENTICATION_CODE: " + DuplicateAuth }
+        };
+        return new JObject { ["data"] = new JObject
+        {
+            ["ext_system_id"] = id, ["transmission_messages"] = messages,
+            ["web_view"] = "https://example.invalid/recovered", ["mark"] = null, ["uid"] = null
+        }};
+    }
+
+    static void RecoverWrappedDuplicate()
+    {
+        var source = new Source();
+        var http = new Http(source.Id, InvoiceProviderCatalog.ITimologiaKey);
+        var service = Service(http);
+        var route = Route(http.Key);
+        var reply = DuplicateReply(source.Id);
+        string body = reply.ToString();
+        HttpResponseMessage UnconfirmedPost(string payload)
+        {
+            return Reply("{}", 500);
+        }
+        HttpResponseMessage Lookup()
+        {
+            return Reply(body);
+        }
+        http.InvoicePost = UnconfirmedPost;
+        http.Lookup = Lookup;
+        var first = service.Send(source.Id, route, source);
+        Equal("Unknown", first.State);
+        // Simulate the prior adapter's saved Unknown lookup revision.
+        var store = new SqlITimologiaSubmissionStore(database);
+        using (store.Acquire(source.Id))
+        {
+            var old = store.LoadLatest(source.Id, true, "000000000");
+            old.ResponseJson = body;
+            old.StatusCode = 200;
+            store.Complete(old);
+        }
+        var recovered = service.Recover(source.Id);
+        Equal("Accepted", recovered.State);
+        var latest = Latest(source.Id);
+        var restored = ProviderSubmissionService.ReadAcceptedResponse(latest);
+        Equal(DuplicateMark, restored.Mark);
+        Equal(DuplicateUid, restored.Uid);
+        Equal(DuplicateAuth, restored.VerificationHash);
+        var missing = ProviderPrintMetadata.Missing(http.Key, restored);
+        Equal(0, missing.Length);
+        var repeated = service.Send(source.Id, route, source, true);
+        Equal("Accepted", repeated.State);
+        Equal(1, http.Posts);
+        Equal(1, http.Gets);
+    }
+
+    static void RecoverExternalIdConflict()
+    {
+        var source = new Source();
+        var http = new Http(source.Id, InvoiceProviderCatalog.ITimologiaKey);
+        HttpResponseMessage DuplicatePost(string payload)
+        {
+            return Reply("{\"errors\":{\"ext_system_id\":[\"has already been taken.\"]}}", 422);
+        }
+        bool matching = false;
+        HttpResponseMessage Lookup()
+        {
+            Guid returnedId = matching ? source.Id : Guid.Empty;
+            string body = TimReply(returnedId);
+            return Reply(body);
+        }
+        http.InvoicePost = DuplicatePost;
+        http.Lookup = Lookup;
+        var service = Service(http);
+        var route = Route(http.Key);
+        var first = service.Send(source.Id, route, source);
+        Equal("ReconciliationRequired", first.State);
+        Equal(1, http.Posts);
+        Equal(1, http.Gets);
+        string expectedLookup = "/api/v1/invoices/" + source.Id.ToString("N");
+        Equal(expectedLookup, http.LastLookupPath);
+        matching = true;
+        var recovered = service.Recover(source.Id);
+        Equal("Accepted", recovered.State);
+        Equal(first.AttemptId, recovered.AttemptId);
+        Equal(1, http.Posts);
+        Equal(2, http.Gets);
+    }
+
+    static void MissingExternalIdConflict()
+    {
+        var source = new Source();
+        var http = new Http(source.Id, InvoiceProviderCatalog.ITimologiaKey);
+        HttpResponseMessage DuplicatePost(string payload)
+        {
+            return Reply("[\"The ext system id has already been taken.\"]", 422);
+        }
+        HttpResponseMessage Missing()
+        {
+            return Reply("{}", 404);
+        }
+        http.InvoicePost = DuplicatePost;
+        http.Lookup = Missing;
+        var service = Service(http);
+        var route = Route(http.Key);
+        var missing = service.Send(source.Id, route, source);
+        Equal("Rejected", missing.State);
+        service.Send(source.Id, route, source);
+        Equal(1, http.Posts);
+        Equal(1, http.Gets);
+        http.InvoicePost = null;
+        var accepted = service.Send(source.Id, route, source, true);
+        Equal("Accepted", accepted.State);
+        Equal(2, http.Posts);
+        var resent = JObject.Parse(http.LastPayload);
+        string id = source.Id.ToString("N");
+        Equal(id, (string)resent["ext_system_id"]);
+    }
+
+    static void RecoverLegacyExternalIdConflict()
+    {
+        var source = new Source();
+        var http = new Http(source.Id, InvoiceProviderCatalog.ITimologiaKey);
+        HttpResponseMessage UnconfirmedPost(string payload)
+        {
+            return Reply("{}", 500);
+        }
+        http.InvoicePost = UnconfirmedPost;
+        var service = Service(http);
+        var route = Route(http.Key);
+        var first = service.Send(source.Id, route, source);
+        var store = new SqlITimologiaSubmissionStore(database);
+        using (store.Acquire(source.Id))
+        {
+            var old = store.LoadLatest(source.Id, true, "000000000");
+            old.State = "Rejected";
+            old.StatusCode = 422;
+            old.ResponseJson = "{\"message\":\"The ext system id has already been taken.\"}";
+            store.Complete(old);
+        }
+        var otherRoute = Route(InvoiceProviderCatalog.MyDataKey);
+        var recovered = service.Send(source.Id, otherRoute, source, true);
+        Equal("Accepted", recovered.State);
+        Equal(first.AttemptId, recovered.AttemptId);
+        Equal("900010", recovered.Response.Mark);
+        Equal(1, http.Posts);
+        Equal(1, http.Gets);
+    }
+
+    static void GuardWrappedDuplicate()
+    {
+        var source = new Source();
+        var http = new Http(source.Id, InvoiceProviderCatalog.ITimologiaKey);
+        var service = Service(http);
+        var route = Route(http.Key);
+        var reply = DuplicateReply(source.Id);
+        string body = reply.ToString();
+        int status = 404;
+        string lookupBody = "{}";
+        HttpResponseMessage Post(string payload)
+        {
+            return Reply(body, 409);
+        }
+        HttpResponseMessage Lookup()
+        {
+            return Reply(lookupBody, status);
+        }
+        http.InvoicePost = Post;
+        http.Lookup = Lookup;
+        var first = service.Send(source.Id, route, source);
+        Equal("ReconciliationRequired", first.State);
+        var assessment = service.GetResendAssessment(source.Id);
+        Check(!assessment.CanResend, "Duplicate followed by 404 allowed a second POST.");
+        status = 200;
+        foreach (var field in new[] { "mark", "uid", "authentication_code", "cancelled_by_mark", "ext_system_id", "web_view" })
+        {
+            var inconsistent = DuplicateReply(source.Id);
+            inconsistent["data"][field] = "123";
+            lookupBody = inconsistent.ToString();
+            var unresolved = service.Recover(source.Id);
+            Equal("ReconciliationRequired", unresolved.State);
+        }
+        lookupBody = body;
+        var recovered = service.Recover(source.Id);
+        Equal("Accepted", recovered.State);
+        Equal(1, http.Posts);
+    }
+
     sealed class Source : IInvoiceSubmissionSource
     {
         public Guid Id = Guid.NewGuid(); public Invoice Invoice; public int Loads; public bool Legacy;
@@ -757,7 +958,7 @@ internal static class Program
     {
         public readonly Guid Id; public readonly string Key; public int Calls, Posts, Gets, Uploads; public int UploadStatus = 200; public string LastPayload;
         public Func<string,HttpResponseMessage> InvoicePost; public Func<HttpResponseMessage> Lookup;
-        public string AuthorizationScheme, AuthorizationParameter; public bool HasApiKey;
+        public string AuthorizationScheme, AuthorizationParameter, LastLookupPath; public bool HasApiKey;
         public Http(Guid id,string key) { Id = id; Key = key; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
         {
@@ -766,7 +967,7 @@ internal static class Program
             HasApiKey = request.Headers.Contains("X-Auth-Key");
             if (path.Contains("/tokens/")) return Task.FromResult(Reply("{\"token\":\"SECRET-communication\",\"expires_at\":\"2099-01-01T00:00:00Z\"}"));
             if (path.Contains("/upload/")) { Uploads++; return Task.FromResult(Reply("{}",UploadStatus)); }
-            if (request.Method == HttpMethod.Get) { Gets++; return Task.FromResult(Lookup == null ? Reply(TimReply(Id)) : Lookup()); }
+            if (request.Method == HttpMethod.Get) { Gets++; LastLookupPath = path; return Task.FromResult(Lookup == null ? Reply(TimReply(Id)) : Lookup()); }
             Posts++; LastPayload = request.Content.ReadAsStringAsync().GetAwaiter().GetResult(); CheckDispatched(Id,LastPayload);
             return Task.FromResult(InvoicePost != null ? InvoicePost(LastPayload) : Reply(Key == InvoiceProviderCatalog.MyDataKey ? MyDataReply : Key == InvoiceProviderCatalog.ITimologiaKey ? TimReply(Id) : IlydaReply));
         }

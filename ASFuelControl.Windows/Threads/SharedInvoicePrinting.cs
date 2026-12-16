@@ -82,6 +82,33 @@ namespace ASFuelControl.Windows.Threads
             if (profile.PrinterName == null) throw new InvalidOperationException(MissingPrinterMessage);
             return profile;
         }
+        internal static bool NeedsIlydaProviderUrl(Exedron.Invoicing.Core.Models.InvoiceResponse response)
+        {
+            return !string.IsNullOrWhiteSpace(response?.ProviderInvoiceId) &&
+                !string.IsNullOrWhiteSpace(response.Mark) && !IsWebUrl(response.ProviderUrl);
+        }
+
+        private static bool IsWebUrl(string value)
+        {
+            Uri uri;
+            return Uri.TryCreate(value, UriKind.Absolute, out uri) &&
+                (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp) && uri.UserInfo.Length == 0;
+        }
+
+        internal static void RestoreIlydaProviderUrl(Guid invoiceId, Data.MyDataInvoice saved, Exedron.Invoicing.Core.Models.InvoiceResponse response)
+        {
+            if (saved == null || saved.InvoiceId != invoiceId || !NeedsIlydaProviderUrl(response) || !IsWebUrl(saved.ProviderUrl))
+                return;
+            long mark;
+            if (!long.TryParse(response.Mark, out mark) || mark <= 0 || saved.Mark != mark) return;
+            // Legacy Ilyda rows store the provider invoiceId in Uid.
+            if (!string.IsNullOrWhiteSpace(saved.Uid) &&
+                !string.Equals(saved.Uid, response.Uid, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(saved.Uid, response.ProviderInvoiceId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Το αποθηκευμένο UID για αυτό το MARK διαφέρει από τα στοιχεία της Ilyda. Ελέγξτε την υπάρχουσα έκδοση πριν από την εκτύπωση.");
+            response.ProviderUrl = saved.ProviderUrl;
+        }
+
         internal static string Footer(InvoiceWorkflowSnapshot snapshot, Exedron.Invoicing.Core.Models.InvoiceResponse response)
         {
             var provider = snapshot.Provider == null ? null : Exedron.Invoicing.Core.InvoiceProviderCatalog.Get(snapshot.Provider.ProviderKey);
@@ -439,8 +466,9 @@ namespace ASFuelControl.Windows.Threads
             return PrintPages(p, format, pages, documentName, offsetMm);
         }
 
-        internal static string PrintPages(SharedPrinterProfile p, string format, byte[][] pages, string documentName, decimal offsetMm)
+        internal static string PrintPages(SharedPrinterProfile p, string format, byte[][] pages, string documentName, decimal offsetMm, ThermalJobMargins? calibrationMargins = null)
         {
+            ThermalJobMargins margins = p.Thermal ? calibrationMargins ?? ThermalJobMargins.Load() : default(ThermalJobMargins);
             int index = 0;
             using (var job = new PrintDocument())
             {
@@ -503,7 +531,9 @@ namespace ASFuelControl.Windows.Threads
                                 physicalWidth, physicalHeight);
                             var source = new RectangleF(0F, 0F, image.Width,
                                 image.Height);
-                            args.Graphics.DrawImage(image, thermalPageBounds, source,
+                            float calibrationPaperHeight = calibrationMargins.HasValue ? p.HeightHundredths : 0F;
+                            RectangleF printBounds = margins.Apply(thermalPageBounds, area, calibrationPaperHeight);
+                            args.Graphics.DrawImage(image, printBounds, source,
                                 GraphicsUnit.Pixel);
                         }
                         else
@@ -518,8 +548,10 @@ namespace ASFuelControl.Windows.Threads
                             float renderedWidth = image.Width * scale;
                             float renderedHeight = image.Height * scale;
                             float left = p.Thermal ? ThermalPrinterAlignment.CenteredLeft(area, renderedWidth, offsetMm) : area.X;
-                            args.Graphics.DrawImage(image, left, area.Y,
-                                renderedWidth, renderedHeight);
+                            var bounds = new RectangleF(left, area.Y, renderedWidth, renderedHeight);
+                            if (p.Thermal)
+                                bounds = margins.Apply(bounds, area);
+                            args.Graphics.DrawImage(image, bounds);
                         }
                     }
                     args.HasMorePages = index < pages.Length;

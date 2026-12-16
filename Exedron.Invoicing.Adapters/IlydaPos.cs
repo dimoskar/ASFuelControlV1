@@ -93,7 +93,7 @@ namespace Exedron.Invoicing.Adapters
                     CancelUnusedPaymentSignature(invoiceId, saved.CancelReason);
                     saved = options.PosStore.Load(invoiceId);
                 }
-                if (saved.State != "Cancelled" && saved.State != "Rejected" && saved.State != "Expired" && !SameJson(JObject.Parse(saved.RequestJson), request))
+                if (saved.State != ProviderPaymentAttemptStates.Superseded && saved.State != "Cancelled" && saved.State != "Rejected" && saved.State != "Expired" && !SameJson(JObject.Parse(saved.RequestJson), request))
                     throw new InvalidOperationException("Ilyda: Τα ποσά, το POS ή η ταυτότητα παραστατικού άλλαξαν. Απαιτείται έλεγχος/ακύρωση της προηγούμενης υπογραφής πριν από νέα πληρωμή.");
                 if (saved.State == "Requesting" || saved.State == "Unknown" || saved.State == "CancelPending")
                     throw new InvalidOperationException("Ilyda: Η προηγούμενη αίτηση/ακύρωση υπογραφής δεν επιβεβαιώθηκε. Απαιτείται έλεγχος στον πάροχο πριν από νέα αίτηση.");
@@ -209,7 +209,7 @@ namespace Exedron.Invoicing.Adapters
         public void CancelUnusedPaymentSignature(Guid invoiceId, string reason)
         {
             var saved = options.PosStore.Load(invoiceId);
-            if (saved == null || saved.State == "Cancelled" || saved.State == "Rejected") return;
+            if (saved == null || saved.State == "Cancelled" || saved.State == "Rejected" || saved.State == ProviderPaymentAttemptStates.Superseded) return;
             CheckPosScope(saved);
             if (saved.State == "Expired" && saved.PaymentState == null) return;
             if (saved.State != "Ready" && saved.State != "CancelPending") throw new InvalidOperationException("Ilyda: Απαιτείται έλεγχος της προηγούμενης υπογραφής.");

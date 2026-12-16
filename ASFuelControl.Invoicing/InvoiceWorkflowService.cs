@@ -69,6 +69,7 @@ namespace ASFuelControl.Invoicing
         // invoice provider. The original evidence remains immutable here and is
         // replaced in the host projection only after provider acceptance.
         public LegacyFiscalEvidenceReplacement LegacyFiscalReplacement { get; set; }
+        public SignedMyDataApproval SignedMyData { get; set; }
         InvoiceBuildRequest IInvoiceSubmissionSource.Prepare(Guid id, ProviderRoute route)
         {
             if (id != InvoiceId || JsonConvert.SerializeObject(route) != JsonConvert.SerializeObject(Provider)) throw new InvalidOperationException("Workflow route mismatch.");
@@ -96,6 +97,14 @@ namespace ASFuelControl.Invoicing
         public int PaymentType { get; set; }
         public string ChangedBy { get; set; }
         public DateTime ChangedUtc { get; set; }
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public Guid? PaymentChangeAttemptId { get; set; }
+
+        public bool Supersedes(Guid attemptId, DateTime updatedUtc)
+        {
+            return PreviousPaymentType != PaymentType &&
+                (PaymentChangeAttemptId.HasValue ? PaymentChangeAttemptId.Value == attemptId : ChangedUtc > updatedUtc);
+        }
     }
     public sealed class InvoiceDispatchDateChange
     {
@@ -145,6 +154,13 @@ namespace ASFuelControl.Invoicing
         public DateTime ChangedUtc { get; set; }
         public string Reason { get; set; }
     }
+    public sealed class SignedMyDataApproval
+    {
+        public Guid AdministratorId { get; set; }
+        public string Signature { get; set; }
+        public string FiscalQr { get; set; }
+    }
+
     public sealed class LegacyFiscalEvidenceReplacement
     {
         public string PreviousInvoiceSignature { get; set; }
@@ -159,6 +175,7 @@ namespace ASFuelControl.Invoicing
         public Guid? AcceptedAttemptId { get; internal set; }
         public InvoiceResponse Response { get; internal set; }
         public string FiscalQrCodeUrl { get; internal set; }
+        public bool PreserveDeviceEvidence { get; internal set; }
         public string PaymentState { get; internal set; }
         public FiscalOperationRecord Print { get; internal set; }
         public bool Accepted => AcceptedAttemptId.HasValue;
@@ -232,8 +249,15 @@ namespace ASFuelControl.Invoicing
             IInvoiceWorkflowSource source, bool print = true, string reprintReason = null,
             string reprintDestination = null)
         {
-            return ProcessCore(invoiceId,source,print,reprintReason,false,false,
-                reprintDestination,true,false);
+            return ProcessAutomatic(invoiceId, source, print, reprintReason, reprintDestination);
+        }
+
+        public const string ManualPaymentRecoveryMessage = "Η αυτόματη διαβίβαση σταμάτησε μετά από επανειλημμένες ανεπιβεβαίωτες προσπάθειες POS. Επιλέξτε Ανάκτηση κατάστασης.";
+
+        public InvoiceWorkflowResult ProcessAutomatic(Guid invoiceId, IInvoiceWorkflowSource source, bool print,
+            string reprintReason = null, string reprintDestination = null, bool retryRejected = false)
+        {
+            return ProcessCore(invoiceId, source, print, reprintReason, retryRejected, false, reprintDestination, true, false);
         }
 
         public InvoiceWorkflowResult ProcessIssueDateReissue(Guid invoiceId,
@@ -243,10 +267,34 @@ namespace ASFuelControl.Invoicing
                 null, false, supersedeSignedRequest);
         }
 
+        public InvoiceWorkflowResult ProcessReviewedFuelQuantity(Guid invoiceId, Guid attemptId, long revision, string payloadHash, decimal quantity)
+        {
+            using (var lease = database.EnterInvoice(invoiceId))
+            {
+                var previous = history.Load(lease, FiscalJournalFamily.Signing).LastOrDefault();
+                byte[] saved = snapshots.Load(lease);
+                if (previous == null || previous.State != "Rejected" || previous.AttemptId != attemptId ||
+                    previous.Revision != revision || previous.PayloadFormat != SamtecFiscalSigner.FuelSummaryFormat || saved == null)
+                {
+                    throw new InvalidOperationException("Η προσπάθεια σήμανσης άλλαξε. Ανανεώστε το παραστατικό.");
+                }
+                string json = Encoding.UTF8.GetString(saved);
+                var snapshot = JsonConvert.DeserializeObject<InvoiceWorkflowSnapshot>(json);
+                var frozen = snapshot.Signing;
+                var originalScope = JsonConvert.DeserializeObject<FiscalSigningScope>(previous.Scope);
+                if (frozen == null || frozen.PayloadSha256 != payloadHash || !frozen.Payload.SequenceEqual(previous.RequestPayload) ||
+                    !FiscalSigningCoordinator.SameScope(frozen.Scope, originalScope))
+                {
+                    throw new InvalidOperationException("Το αποθηκευμένο αίτημα σήμανσης άλλαξε. Ανανεώστε το παραστατικό.");
+                }
+                return ProcessCore(invoiceId, null, false, null, true, false, null, false, false, quantity);
+            }
+        }
+
         private InvoiceWorkflowResult ProcessCore(Guid invoiceId, IInvoiceWorkflowSource source,
             bool print, string reprintReason, bool retryRejected, bool retryDeclinedPayment,
-            string reprintDestination, bool automaticSamtecAmountCorrection,
-            bool supersedeSignedRequest)
+            string reprintDestination, bool automatic,
+            bool supersedeSignedRequest, decimal? reviewedFuelQuantity = null)
         {
             using (var lease = database.EnterInvoice(invoiceId))
             {
@@ -257,6 +305,8 @@ namespace ASFuelControl.Invoicing
                     foreach (FiscalJournalFamily family in Enum.GetValues(typeof(FiscalJournalFamily)))
                         if (history.Load(lease, family).Any()) throw new InvalidOperationException("Existing fiscal history needs migration/reconciliation before PrintAgent takes ownership.");
                     var prepared = source?.Prepare(lease) ?? throw new InvalidOperationException("A source is required for first issuance.");
+                    if (prepared.SignedMyData != null)
+                        throw new InvalidOperationException("Η υπάρχουσα σήμανση πρέπει να επαληθευτεί από τον κατάλογο παραστατικών.");
                     Validate(prepared, invoiceId);
                     bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(prepared));
                     snapshots.Save(lease, bytes);
@@ -265,7 +315,14 @@ namespace ASFuelControl.Invoicing
                 // The fingerprinted input was fully validated before first persistence.
                 // Reprinting must remain independent of today's mapper/serializer rules.
                 Validate(snapshot, invoiceId, false);
-                if (snapshot.Provider != null && currentConnection != null &&
+                if (automatic && snapshot.Payment != null)
+                {
+                    var payment = history.Load(lease, FiscalJournalFamily.Payment).LastOrDefault();
+                    if (SqlProviderPaymentStore.RequiresManualRecovery(database, lease, payment))
+                        return new InvoiceWorkflowResult { FiscalState = "Payment: Unknown", PaymentState = "Unknown",
+                            Response = new InvoiceResponse { Errors = new[] { ManualPaymentRecoveryMessage } } };
+                }
+                if (snapshot.SignedMyData == null && snapshot.Provider != null && currentConnection != null &&
                     !Enum.GetValues(typeof(FiscalJournalFamily)).Cast<FiscalJournalFamily>().Any(f => history.Load(lease,f).Any()))
                 {
                     var configured = currentConnection(snapshot.Provider) ?? throw new InvalidOperationException("The configured provider connection is unavailable.");
@@ -277,8 +334,8 @@ namespace ASFuelControl.Invoicing
                 var previousPrint = new SqlFiscalOperationStore(database).Load(lease, true).LastOrDefault();
                 if (reprintReason != null && previousPrint == null) throw new InvalidOperationException("There is no saved print job to reprint.");
 
-                var result = new InvoiceWorkflowResult { LocalOnly = snapshot.LocalOnly };
-                if (previousPrint != null)
+                var result = new InvoiceWorkflowResult { LocalOnly = snapshot.LocalOnly, PreserveDeviceEvidence = snapshot.SignedMyData != null };
+                if (previousPrint != null && (snapshot.SignedMyData == null || print))
                 {
                     // Once printing has started, acceptance is already proven by its
                     // source FK. A print retry makes NO provider, device or POS call.
@@ -296,9 +353,12 @@ namespace ASFuelControl.Invoicing
                         result.FiscalState = snapshot.LocalOnly ? "LocalOnly" : "Accepted";
                         if (!snapshot.LocalOnly && snapshot.Provider != null)
                         {
-                            var submission = history.Load(lease,FiscalJournalFamily.Submission)
-                                .Single(a => a.AttemptId == previousPrint.OriginalAttemptId);
-                            result.Response = ProviderSubmissionService.ReadAcceptedResponse(submission);
+                            var submissions = history.Load(lease,FiscalJournalFamily.Submission);
+                            // A signed-only print can predate the administrator's direct transmission.
+                            var submission = snapshot.SignedMyData != null && previousPrint.OriginalAttemptId == snapshot.Signing?.AttemptId
+                                ? submissions.LastOrDefault(a => a.State == "Accepted")
+                                : submissions.Single(a => a.AttemptId == previousPrint.OriginalAttemptId);
+                            if (submission != null) result.Response = ProviderSubmissionService.ReadAcceptedResponse(submission);
                         }
                         if (!snapshot.LocalOnly && snapshot.Signing != null)
                         {
@@ -319,8 +379,9 @@ namespace ASFuelControl.Invoicing
                     var submissionHistory = history.Load(lease,
                         FiscalJournalFamily.Submission);
                     var previousSubmission = submissionHistory.LastOrDefault();
-                    bool regenerateRejectedSubmission = retryRejected && source != null &&
+                    bool regenerateRejectedSubmission = retryRejected && source != null && snapshot.SignedMyData == null &&
                         previousSubmission != null &&
+                        !ProviderSubmissionService.IsLegacyITimologiaExternalIdConflict(previousSubmission) &&
                         (previousSubmission.State == "Rejected" ||
                             previousSubmission.State == "RetryAuthorized");
                     Guid? releasedSubmissionAttemptId =
@@ -374,12 +435,19 @@ namespace ASFuelControl.Invoicing
                     }
 
                     if (snapshot.LocalOnly) result.FiscalState = "LocalOnly";
-                    if (snapshot.Signing != null)
+                    if (snapshot.SignedMyData != null)
+                    {
+                        result.AcceptedAttemptId = snapshot.Signing?.AttemptId;
+                        result.FiscalQrCodeUrl = snapshot.SignedMyData.FiscalQr;
+                        result.Response = new InvoiceResponse { InvoiceSignature = snapshot.SignedMyData.Signature, QrCodeUrl = result.FiscalQrCodeUrl };
+                    }
+                    else if (snapshot.Signing != null)
                     {
                         var previousSigning = history.Load(lease,FiscalJournalFamily.Signing).LastOrDefault();
-                        bool retrySigning = retryRejected;
+                        bool confirmedUnsigned = IsConfirmedUnsignedSamtec(previousSigning);
+                        bool retrySigning = retryRejected && !(automatic && confirmedUnsigned);
                         InvoiceWorkflowSnapshot regenerated = null;
-                        if (!retrySigning && automaticSamtecAmountCorrection && source != null &&
+                        if (!retrySigning && automatic && !confirmedUnsigned && !retryRejected && source != null &&
                             IsAutomaticSamtecAmountCorrection(lease,snapshot,previousSigning))
                         {
                             regenerated = source.Prepare(lease) ?? throw new InvalidOperationException(
@@ -391,7 +459,29 @@ namespace ASFuelControl.Invoicing
                         if (retrySigning && previousSigning?.State == FiscalSigningState.Rejected.ToString() &&
                             snapshot.Signing.Scope.SignerKey == SamtecFiscalSigner.Key)
                         {
-                            if (source != null)
+                            if (confirmedUnsigned || reviewedFuelQuantity.HasValue)
+                            {
+                                var frozen = snapshot.Signing;
+                                var originalScope = JsonConvert.DeserializeObject<FiscalSigningScope>(previousSigning.Scope);
+                                if (!FiscalSigningCoordinator.SameScope(frozen.Scope, originalScope))
+                                {
+                                    throw new InvalidOperationException("Η συσκευή σήμανσης διαφέρει από την αρχική προσπάθεια.");
+                                }
+                                if (reviewedFuelQuantity.HasValue)
+                                {
+                                    snapshot.Signing = SamtecFiscalSigner.ApplyReviewedFuelQuantity(frozen, reviewedFuelQuantity.Value);
+                                }
+                                else
+                                {
+                                    var attemptId = Guid.NewGuid();
+                                    var payload = frozen.Payload;
+                                    snapshot.Signing = new FiscalSigningRequest(attemptId, frozen.Document, frozen.Scope, frozen.PayloadFormat, payload);
+                                }
+                                string json = JsonConvert.SerializeObject(snapshot);
+                                byte[] replacement = Encoding.UTF8.GetBytes(json);
+                                bytes = snapshots.ReplaceAfterRejectedSigning(lease, bytes, replacement);
+                            }
+                            else if (source != null)
                             {
                                 if (regenerated == null)
                                     regenerated = source.Prepare(lease) ?? throw new InvalidOperationException(
@@ -465,7 +555,7 @@ namespace ASFuelControl.Invoicing
                                 result.OfflineAttemptId = submitted.AttemptId;
                             else return result;
                         }
-                        if (snapshot.Signing != null)
+                        if (snapshot.Signing != null || snapshot.SignedMyData != null)
                         {
                             submitted.Response.InvoiceSignature = result.Response.InvoiceSignature;
                             if (string.IsNullOrWhiteSpace(submitted.Response.QrCodeUrl)) submitted.Response.QrCodeUrl = result.Response.QrCodeUrl;
@@ -515,6 +605,7 @@ namespace ASFuelControl.Invoicing
             if (previousSigning == null || snapshot?.Signing == null ||
                 previousSigning.State != FiscalSigningState.Rejected.ToString() ||
                 snapshot.Signing.Scope.SignerKey != SamtecFiscalSigner.Key ||
+                previousSigning.PayloadFormat == SamtecFiscalSigner.FuelSummaryFormat ||
                 !IsSamtecAmountMismatch(previousSigning))
                 return false;
 
@@ -545,6 +636,18 @@ namespace ASFuelControl.Invoicing
             {
                 return false;
             }
+        }
+
+        public static bool IsConfirmedUnsignedSamtec(FiscalAttemptEvidence evidence)
+        {
+            if (evidence?.Family != "Signing" || evidence.State != "Rejected" ||
+                (evidence.PayloadFormat != SamtecFiscalSigner.Format && evidence.PayloadFormat != SamtecFiscalSigner.FuelSummaryFormat))
+            {
+                return false;
+            }
+            var outcome = JObject.Parse(evidence.SnapshotJson);
+            string diagnostic = (string)outcome["ResultDiagnostic"];
+            return diagnostic == SamtecFiscalSigner.OperatorReconciliationDiagnostic || diagnostic == SamtecFiscalSigner.ConfirmedUnsignedDiagnostic;
         }
 
         private static bool IsSamtecAmountMismatch(FiscalAttemptEvidence evidence)
@@ -581,6 +684,13 @@ namespace ASFuelControl.Invoicing
                 throw new InvalidOperationException("Invalid reprint routing request.",ex);
             }
         }
+        public static void ValidateSignedMyData(InvoiceWorkflowSnapshot snapshot, Guid invoiceId)
+        {
+            if (snapshot?.SignedMyData == null)
+                throw new InvalidOperationException("Απαιτείται έγκριση διαχειριστή για το σημασμένο παραστατικό.");
+            Validate(snapshot, invoiceId);
+        }
+
         private static void Validate(InvoiceWorkflowSnapshot value, Guid id, bool validateInvoice = true)
         {
             if (value == null || value.Version != 1 && value.Version != 2 || value.InvoiceId != id ||
@@ -588,6 +698,10 @@ namespace ASFuelControl.Invoicing
                 string.IsNullOrWhiteSpace(value.PrintDestination) || string.IsNullOrWhiteSpace(value.PrintFormat)) throw new InvalidOperationException("Incomplete workflow snapshot.");
             if (value.LocalOnly && (value.Provider != null || value.Signing != null || value.Payment != null))
                 throw new InvalidOperationException("Local-only processing cannot include external fiscal or payment operations.");
+            if (value.SignedMyData != null && (value.SignedMyData.AdministratorId == Guid.Empty ||
+                !SamtecFiscalSigner.ValidSignature(value.SignedMyData.Signature) || value.Provider?.ProviderKey != InvoiceProviderCatalog.MyDataKey ||
+                value.LocalOnly || value.Payment != null || value.LegacyFiscalReplacement != null))
+                throw new InvalidOperationException("Απαιτείται υπάρχουσα φορολογική σήμανση και απευθείας διαβίβαση myDATA.");
             if (value.MyDieselCouponCaseId.HasValue && (value.Version != 2 || value.MyDieselScope == null || value.LocalOnly || value.Provider == null))
                 throw new InvalidOperationException("myDiesel requires a version-2 electronic invoice workflow and a frozen non-secret coupon scope.");
             if (value.MyDieselCouponCaseId.HasValue && value.Provider != null && value.Provider.ProviderKey == InvoiceProviderCatalog.MyDataKey)
@@ -640,7 +754,7 @@ namespace ASFuelControl.Invoicing
                     value.SubmissionReceiverChanges?.LastOrDefault();
                 bool reusedApprovedPayment = pos && value.Payment == null &&
                     receiverChange?.ReusedApprovedPayment == true;
-                if (pos != (value.Payment != null) && !integratedSamtecPos &&
+                if (pos != (value.Payment != null) && !integratedSamtecPos && value.SignedMyData == null &&
                     !reusedApprovedPayment)
                     throw new InvalidOperationException("Explicit POS route required exactly for card/IRIS invoices unless Samtec performs the integrated POS transaction.");
                 if (value.Signing != null && (value.Provider.ProviderKey != InvoiceProviderCatalog.MyDataKey ||
@@ -803,7 +917,7 @@ namespace ASFuelControl.Invoicing
             return saved;
         }
 
-        private static InvoiceBuildRequest MergeSignedInvoiceForSubmission(
+        public static InvoiceBuildRequest MergeSignedInvoiceForSubmission(
             InvoiceBuildRequest saved, InvoiceBuildRequest regenerated)
         {
             if (saved?.Invoice == null || regenerated?.Invoice == null)

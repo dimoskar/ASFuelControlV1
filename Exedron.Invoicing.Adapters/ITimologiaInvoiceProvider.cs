@@ -85,6 +85,10 @@ namespace Exedron.Invoicing.Adapters
             using (options.SubmissionStore.Acquire(invoiceId))
             {
                 var previous = options.SubmissionStore.LoadLatest(invoiceId, options.TestMode, NormalizeVat(options.IssuerVat));
+                if (previous?.State == "Rejected" && ITimologiaSubmissionAttempt.IsExternalIdTaken(previous.StatusCode, previous.ResponseJson))
+                {
+                    return LookupInvoice(invoiceId).Response;
+                }
                 if (previous != null && previous.State != "Rejected")
                 {
                     string validation = Validate(invoice);
@@ -161,10 +165,11 @@ namespace Exedron.Invoicing.Adapters
                 bool recoverAlreadyRegistered = IsAlreadyRegisteredAtMyData(
                     result.StatusCode, result.Body);
                 InvoiceResponse invoiceResponse;
-                if (recoverAlreadyRegistered)
+                var wrapped = ReadWrappedDuplicate(result.Body);
+                bool externalIdTaken = ITimologiaSubmissionAttempt.IsExternalIdTaken((int)result.StatusCode, result.Body);
+                if (wrapped != null || recoverAlreadyRegistered || externalIdTaken)
                 {
-                    var recoveredInvoiceId = Guid.Parse(externalSystemId);
-                    invoiceResponse = LookupInvoice(recoveredInvoiceId).Response;
+                    invoiceResponse = LookupInvoice(invoiceId).Response;
                 }
                 else if (requiresReconciliation)
                 {
@@ -217,6 +222,14 @@ namespace Exedron.Invoicing.Adapters
                 using (options.SubmissionStore.Acquire(invoiceId))
                 {
                     var saved = options.SubmissionStore.LoadLatest(invoiceId, options.TestMode, NormalizeVat(options.IssuerVat));
+                    if (saved?.State == "Rejected" && ITimologiaSubmissionAttempt.IsExternalIdTaken(saved.StatusCode, saved.ResponseJson))
+                    {
+                        // Older releases stored this exact provider response as a rejection.
+                        // Persist the recovery state before any network call.
+                        saved.State = "ReconciliationRequired";
+                        saved.CompletedUtc = DateTime.UtcNow;
+                        options.SubmissionStore.Complete(saved);
+                    }
                     if (saved != null && saved.State == "Accepted")
                     {
                         accepted = MapResponse(saved.PrintMetadataResponseJson ?? saved.ResponseJson, invoiceId.ToString("N"));
@@ -228,17 +241,25 @@ namespace Exedron.Invoicing.Adapters
                     var result = SendJson(HttpMethod.Get, endpoint, token, null);
                     if (result.StatusCode == HttpStatusCode.Unauthorized)
                         result = SendJson(HttpMethod.Get, endpoint, GetCommunicationToken(true), null);
-                    var response = result.IsSuccess ? MapResponse(result.Body, invoiceId.ToString("N", CultureInfo.InvariantCulture)) : ErrorResponse(DescribeFailure(result));
+                    var externalId = invoiceId.ToString("N", CultureInfo.InvariantCulture);
+                    string lookupBody = result.Body;
+                    string duplicateProblem = null;
+                    if (saved != null && (saved.State == "Unknown" || saved.State == "Sending" || saved.State == "ReconciliationRequired"))
+                    {
+                        duplicateProblem = ReconcileWrappedDuplicate(saved, result, externalId, out lookupBody);
+                    }
+                    var response = duplicateProblem != null ? ErrorResponse(duplicateProblem) :
+                        result.IsSuccess ? MapResponse(lookupBody, externalId) : ErrorResponse(DescribeFailure(result));
                     ITimologiaInvoiceData data = null;
                     if (!response.HasErrors)
                     {
-                        var lookupReply = JsonConvert.DeserializeObject<ITimologiaInvoiceReply>(result.Body, JsonSettings);
+                        var lookupReply = JsonConvert.DeserializeObject<ITimologiaInvoiceReply>(lookupBody, JsonSettings);
                         data = lookupReply?.Data;
                         if (string.IsNullOrWhiteSpace(data?.ExternalSystemId))
                             response = ErrorResponse("iTimologia lookup omitted the external invoice identity. Reconciliation remains unconfirmed.");
                     }
                     bool reconciliationRequired = saved?.State == "ReconciliationRequired";
-                    bool reconciliationNotFound = reconciliationRequired &&
+                    bool reconciliationNotFound = reconciliationRequired && saved.DuplicateResponseJson == null &&
                         result.StatusCode == HttpStatusCode.NotFound;
                     if (!response.HasErrors && reconciliationRequired &&
                         ((!string.IsNullOrWhiteSpace(saved.ReconciliationMark) && saved.ReconciliationMark != data?.Mark) ||
@@ -256,7 +277,11 @@ namespace Exedron.Invoicing.Adapters
                     if (saved != null && (saved.State == "Sending" || saved.State == "Unknown" || reconciliationRequired))
                     {
                         saved.StatusCode = (int)result.StatusCode;
-                        saved.ResponseJson = result.Body;
+                        saved.ResponseJson = response.HasErrors ? result.Body : lookupBody;
+                        if (string.IsNullOrWhiteSpace(saved.ResponseJson) && saved.DuplicateResponseJson != null)
+                        {
+                            saved.ResponseJson = saved.DuplicateResponseJson;
+                        }
                         saved.CompletedUtc = DateTime.UtcNow;
                         saved.State = reconciliationNotFound ? "Rejected" :
                             response.HasErrors && reconciliationRequired ? "ReconciliationRequired" :
@@ -277,7 +302,7 @@ namespace Exedron.Invoicing.Adapters
                         accepted.Warnings = new[] { "Invoice remains accepted; print metadata retrieval is incomplete or inconsistent. No new invoice was sent." };
                         return new InvoiceLookupResult { Response = accepted };
                     }
-                    return new InvoiceLookupResult { NotFound = result.StatusCode == HttpStatusCode.NotFound, Response = response };
+                    return new InvoiceLookupResult { NotFound = result.StatusCode == HttpStatusCode.NotFound && saved?.DuplicateResponseJson == null, Response = response };
                 }
             }
             catch (Exception ex)
@@ -537,6 +562,8 @@ namespace Exedron.Invoicing.Adapters
                                 out reconciliationUid, out reconciliationMark);
                             if (requiresReconciliation)
                             {
+                                var duplicate = ReadWrappedDuplicate(responseBody);
+                                if (duplicate != null) trace.DuplicateResponseJson = responseBody;
                                 trace.ReconciliationUid = reconciliationUid;
                                 trace.ReconciliationMark = reconciliationMark;
                                 trace.State = "ReconciliationRequired";
@@ -601,7 +628,7 @@ namespace Exedron.Invoicing.Adapters
                 return true;
             }
 
-            return IsAlreadyRegisteredAtMyData(status, body);
+            return IsAlreadyRegisteredAtMyData(status, body) || ITimologiaSubmissionAttempt.IsExternalIdTaken((int)status, body);
         }
 
         private static bool IsAlreadyRegisteredAtMyData(HttpStatusCode status,
@@ -620,10 +647,150 @@ namespace Exedron.Invoicing.Adapters
             return alreadyRegistered && prohibitsResend;
         }
 
+        private sealed class DuplicateMarking
+        {
+            public string Uid;
+            public string Mark;
+            public string AuthenticationCode;
+            public bool Conflict;
+        }
+
+        private static DuplicateMarking ReadWrappedDuplicate(string body)
+        {
+            if (string.IsNullOrWhiteSpace(body) || !body.Contains("228")) return null;
+            JObject reply;
+            try
+            {
+                reply = JObject.Parse(body);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+
+            var data = reply["data"] as JObject;
+            var messages = data?["transmission_messages"] as JArray;
+            var errors = reply["errors"] as JArray;
+            DuplicateMarking found = null;
+            const RegexOptions flags = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+            foreach (var list in new[] { messages, errors })
+            {
+                if (list == null) continue;
+                foreach (var entry in list.OfType<JObject>())
+                {
+                    if (entry["code"]?.ToString() != "409") continue;
+                    string message = entry["message"]?.Type == JTokenType.String ? (string)entry["message"] : null;
+                    if (message == null || !Regex.IsMatch(message, @"^\s*228\b\s*[:\-]?\s*duplicate\s+at\s+mydata\b", flags)) continue;
+                    if (found == null) found = new DuplicateMarking();
+                    // The UID and authentication code are both 40 hex digits. Only read labelled values.
+                    var fields = Regex.Matches(message, @"\b(MARK|UID|AUTHENTICATION_CODE)\s*:\s*([^\s,;]+)", flags);
+                    foreach (Match field in fields)
+                    {
+                        string name = field.Groups[1].Value.ToUpperInvariant();
+                        string value = field.Groups[2].Value.ToUpperInvariant();
+                        string pattern = name == "MARK" ? @"^[1-9][0-9]{14}$" : @"^[A-F0-9]{40}$";
+                        if (!Regex.IsMatch(value, pattern, flags))
+                        {
+                            found.Conflict = true;
+                            continue;
+                        }
+                        if (name == "MARK") found.Conflict |= !MergeMarking(ref found.Mark, value);
+                        if (name == "UID") found.Conflict |= !MergeMarking(ref found.Uid, value);
+                        if (name == "AUTHENTICATION_CODE") found.Conflict |= !MergeMarking(ref found.AuthenticationCode, value);
+                    }
+                }
+            }
+            return found;
+        }
+
+        private static bool MergeMarking(ref string existing, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return true;
+            if (!string.IsNullOrWhiteSpace(existing)) return string.Equals(existing, value, StringComparison.OrdinalIgnoreCase);
+            existing = value;
+            return true;
+        }
+
+        private static string ReconcileWrappedDuplicate(ITimologiaSubmissionAttempt saved, ApiResult result,
+            string externalId, out string lookupBody)
+        {
+            lookupBody = result.Body;
+            // Older versions saved the wrapped response as Unknown. Pin its evidence
+            // before a failed lookup can replace it or a 404 can offer another POST.
+            string originalBody = saved.DuplicateResponseJson ?? saved.ResponseJson;
+            var original = ReadWrappedDuplicate(originalBody);
+            var current = ReadWrappedDuplicate(result.Body);
+            if (original == null && current == null) return null;
+            saved.DuplicateResponseJson = original == null ? result.Body : originalBody;
+            saved.State = "ReconciliationRequired";
+            var expected = new DuplicateMarking { Mark = saved.ReconciliationMark, Uid = saved.ReconciliationUid };
+            const string mismatch = "iTimologia returned conflicting duplicate evidence. Verify the original MARK and UID with the provider.";
+            foreach (var evidence in new[] { original, current })
+            {
+                if (evidence == null) continue;
+                if (evidence.Conflict || !MergeMarking(ref expected.Mark, evidence.Mark) ||
+                    !MergeMarking(ref expected.Uid, evidence.Uid) ||
+                    !MergeMarking(ref expected.AuthenticationCode, evidence.AuthenticationCode)) return mismatch;
+                saved.ReconciliationMark = expected.Mark;
+                saved.ReconciliationUid = expected.Uid;
+            }
+            if (!result.IsSuccess)
+                return "iTimologia reported a myDATA duplicate. Lookup failed (HTTP " + (int)result.StatusCode + "). Retry recovery for the existing invoice.";
+
+            JObject reply;
+            try
+            {
+                reply = JObject.Parse(result.Body);
+            }
+            catch (JsonException)
+            {
+                return "iTimologia returned an unreadable lookup response. Retry recovery for the existing invoice.";
+            }
+            var data = reply["data"] as JObject;
+            string returnedId = (string)data?["ext_system_id"];
+            string normalizedId = returnedId?.Replace("-", "");
+            if (!string.Equals(normalizedId, externalId, StringComparison.OrdinalIgnoreCase))
+                return "iTimologia lookup did not confirm the original external invoice ID.";
+
+            string mark = (string)data["mark"];
+            string uid = (string)data["uid"];
+            string authentication = (string)data["authentication_code"];
+            if (mark == "0") mark = null;
+            if (!MergeMarking(ref expected.Mark, mark) || !MergeMarking(ref expected.Uid, uid) ||
+                !MergeMarking(ref expected.AuthenticationCode, authentication)) return mismatch;
+
+            // A successful GET must supply both identifiers for this invoice.
+            // Never manufacture acceptance from an earlier POST or a failed lookup.
+            if ((string.IsNullOrWhiteSpace(mark) && current?.Mark == null) ||
+                (string.IsNullOrWhiteSpace(uid) && current?.Uid == null))
+                return "iTimologia has reported a duplicate. Recover again when the provider returns the original MARK and UID.";
+            data["mark"] = expected.Mark;
+            data["uid"] = expected.Uid;
+            data["authentication_code"] = expected.AuthenticationCode;
+            string normalized = reply.ToString(Formatting.None);
+            var response = MapResponse(normalized, externalId);
+            if (response.HasErrors) return string.Join("; ", response.Errors);
+            var missing = ProviderPrintMetadata.Missing(InvoiceProviderCatalog.ITimologiaKey, response);
+            if (missing.Length != 0)
+            {
+                string fields = string.Join(", ", missing);
+                return "iTimologia duplicate MARK " + expected.Mark + " needs provider print details: " + fields + ". Retry recovery.";
+            }
+            lookupBody = normalized;
+            return null;
+        }
+
         private static bool TryReadError228(string body, out string uid, out string mark)
         {
             uid = null;
             mark = null;
+            var duplicate = ReadWrappedDuplicate(body);
+            if (duplicate != null)
+            {
+                uid = duplicate.Uid;
+                mark = duplicate.Mark;
+                return true;
+            }
             if (string.IsNullOrWhiteSpace(body))
             {
                 return false;
@@ -756,6 +923,9 @@ namespace Exedron.Invoicing.Adapters
             var isDeliveryNote = MyDataHeaderFields.IsDeliveryNote(source);
             var movePurpose = MyDataHeaderFields.EffectiveMovePurpose(source);
             var deliveryHeader = MyDataHeaderFields.EffectiveDeliveryHeader(source);
+            bool isStandaloneDeliveryNote = IsStandaloneDeliveryNote(source.InvoiceHeader.InvoiceType);
+            bool requiresPartyAddresses = isDeliveryNote || isStandaloneDeliveryNote;
+            bool includeQuantityAndUnit = MyDataLineFields.IncludeQuantityAndUnit(source.InvoiceHeader.InvoiceType);
             // Validate the shared AADE representation even for JSON transport.
             WorkflowInvoiceXml.Build(source);
             bool isRetail = source.InvoiceHeader.InvoiceType.StartsWith("11.", StringComparison.Ordinal);
@@ -765,21 +935,20 @@ namespace Exedron.Invoicing.Adapters
             string supplyAccount = MyDataPartyFields.SupplyAccountNumber(source);
             if (isRetailDelivery && source.CounterPart == null)
                 throw new InvalidOperationException("A retail delivery receipt requires recipient details. No invoice was submitted.");
-            if (isDeliveryNote || IsStandaloneDeliveryNote(source.InvoiceHeader.InvoiceType))
+            if (requiresPartyAddresses)
                 foreach (var detail in source.InvoiceDetails ?? new InvoiceDetail[0])
                     if (detail == null || string.IsNullOrWhiteSpace(detail.ItemDescription))
                         throw new InvalidOperationException("itemDescr is required for every delivery invoice line. No invoice was submitted.");
             List<InvoiceDetailRequest> details = (source.InvoiceDetails ?? new InvoiceDetail[0])
-                .Select(value => MapDetail(value, isDeliveryNote || IsStandaloneDeliveryNote(source.InvoiceHeader.InvoiceType),
-                    MyDataLineFields.IncludeQuantityAndUnit(source.InvoiceHeader.InvoiceType)))
+                .Select(value => MapDetail(value, requiresPartyAddresses, includeQuantityAndUnit))
                 .ToList();
             var counterpart = isRetail && !isRetailDelivery && supplyAccount == null
                 ? null
-                : MapTrader<CounterpartRequest>(source.CounterPart,isDeliveryNote);
+                : MapTrader<CounterpartRequest>(source.CounterPart, requiresPartyAddresses);
             if (counterpart != null) counterpart.SupplyAccountNumber = supplyAccount;
             bool issuerRequiresAddress = source.Issuer != null &&
                 source.Issuer.Branch != 0;
-            bool includeIssuerAddress = isDeliveryNote || issuerRequiresAddress;
+            bool includeIssuerAddress = requiresPartyAddresses || issuerRequiresAddress;
             IssuerRequest issuer = MapTrader<IssuerRequest>(source.Issuer,
                 includeIssuerAddress);
             if (issuerRequiresAddress)

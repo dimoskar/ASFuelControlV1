@@ -9,7 +9,7 @@ namespace ASFuelControl.Common
     /// <summary>
     /// Base functionality for handling pump and tank protocols
     /// </summary>
-    public class FuelPumpControllerBase : IController, IPendingDeliveryRecovery, IDeliveryAuthorization
+    public class FuelPumpControllerBase : IController, IPendingDeliveryRecovery, IDeliveryAuthorization, INozzleReviewAuthorization
     {
         #region public event definitions
 
@@ -51,6 +51,12 @@ namespace ASFuelControl.Common
             if (pump == null || pump.PendingDelivery == null)
                 return DeliveryAuthorizationState.Checking;
             return pump.PendingDelivery.AuthorizationState;
+        }
+
+        public void SetNozzleReviewCheck(int channel, int address, Func<int, bool> blocked)
+        {
+            var pump = GetFulePoint(channel, address);
+            pump.NozzleReviewCheck = blocked;
         }
 
         public void SetSavedMeterCheck(int channel, int address, Func<bool> missingMeter)
@@ -444,7 +450,7 @@ namespace ASFuelControl.Common
                 FuelPoint fp = this.GetFulePoint(channel, address);
                 if (!fp.Halted)
                     return true;
-                if ((fp.MissingSavedMeter != null && fp.MissingSavedMeter()) ||
+                if (fp.AuthorizationBlockedByReview() ||
                     (fp.PendingDelivery != null && fp.PendingDelivery.AuthorizationState != DeliveryAuthorizationState.Available))
                     return false;
                 fp.QueryResume = true;
@@ -573,7 +579,7 @@ namespace ASFuelControl.Common
             FuelPoint fp = this.GetFulePoint(channel, address);
             if (fp == null)
                 return 0;
-            if (fp.NozzleCount > nozzleId)
+            if (nozzleId < 1 || nozzleId > fp.NozzleCount)
                 return 0;
             return fp.Nozzles[nozzleId - 1].TotalVolume;
         }

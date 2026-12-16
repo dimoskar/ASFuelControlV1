@@ -220,7 +220,10 @@ namespace ASFuelControl.Windows.Threads
         // Request composition and printer execution are explicit test boundaries.
         // These stubs do not claim to test Samtec payload generation or a printer.
         private List<string> CreateInvoiceText(DatabaseModel db, Invoice invoice) => new List<string> { "synthetic invoice text" };
-        private Samtec.WebService.Models.Request CreateInvoiceRequest(Invoice invoice) => new Samtec.WebService.Models.Request();
+        private Samtec.WebService.Models.Request CreateInvoiceRequest(Invoice invoice, bool reportFailure = false)
+        {
+            return new Samtec.WebService.Models.Request();
+        }
         private Samtec.WebService.Models.Request CreateBalanceRequest(ASFuelControl.Data.Balance value) => new Samtec.WebService.Models.Request();
         private Samtec.WebService.Models.Request CreateAlertRequest(ASFuelControl.Data.SystemEvent value) => new Samtec.WebService.Models.Request();
         private Samtec.WebService.Models.Request CreateTankFillingRequest(DatabaseModel db, ASFuelControl.Data.TankFilling value, int code) => new Samtec.WebService.Models.Request();

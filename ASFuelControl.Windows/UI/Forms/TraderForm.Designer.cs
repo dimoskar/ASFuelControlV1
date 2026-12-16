@@ -609,7 +609,7 @@
             // radTextBoxVAT
             // 
             this.radTextBoxVAT.AutoSize = false;
-            this.radTextBoxVAT.DataBindings.Add(new System.Windows.Forms.Binding("Text", this.traderViewModelBindingSource, "TaxRegistrationNumber", true));
+            this.radTextBoxVAT.DataBindings.Add(new System.Windows.Forms.Binding("Text", this.traderViewModelBindingSource, "TaxRegistrationNumber", true, System.Windows.Forms.DataSourceUpdateMode.OnPropertyChanged));
             this.radTextBoxVAT.Dock = System.Windows.Forms.DockStyle.Fill;
             this.radTextBoxVAT.Font = new System.Drawing.Font("Segoe UI", 9.25F);
             this.radTextBoxVAT.Location = new System.Drawing.Point(181, 203);

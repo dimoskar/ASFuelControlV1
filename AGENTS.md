@@ -14,7 +14,7 @@
 - A duplicate invoice must never be created. Every invoice provider and
   myDATA must use its stable invoice identity and destination guards so a
   repeated request resolves to the same invoice rather than creating another
-  invoice.
+  invoice. This rule can be overriten if the users ask for it
 - An invoice must never be left in a state where the user has no safe action
   available.
 - Every submission outcome must provide an explicit operator path:

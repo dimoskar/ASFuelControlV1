@@ -94,7 +94,7 @@ namespace ASFuelControl.Invoicing.Persistence
             database.Write(lease, entry, exists ? (long?)stamp.Entry.Revision : null, state != "Rejected", old =>
                 (old.State == "Sending" || old.State == "Unknown") && state != "Sending" ||
                 old.State == "Rejected" && state == "ReconciliationRequired" &&
-                    IsLegacyMyDataError228Upgrade(old, entry) ||
+                    (IsLegacyMyDataError228Upgrade(old, entry) || IsLegacyExternalIdConflict(old, entry)) ||
                 (old.State == "Queued" || old.State == "QueueFailed") && new[] { "Queued", "QueueFailed", "Accepted" }.Contains(state) ||
                 old.State == "ReconciliationRequired" &&
                     (new[] { "ReconciliationRequired", "Accepted" }.Contains(state) ||
@@ -103,6 +103,18 @@ namespace ASFuelControl.Invoicing.Persistence
             stamps.Remove(value);
             stamps.Add(value, new Stamp { Entry = entry });
         }
+        private bool IsLegacyExternalIdConflict(SqlFiscalDatabase.JournalEntry previous, SqlFiscalDatabase.JournalEntry current)
+        {
+            if (provider != InvoiceProviderCatalog.ITimologiaKey)
+            {
+                return false;
+            }
+            var before = SqlFiscalDatabase.Read<ITimologiaSubmissionAttempt>(previous.Snapshot);
+            var after = SqlFiscalDatabase.Read<ITimologiaSubmissionAttempt>(current.Snapshot);
+            return before.StatusCode == after.StatusCode && before.ResponseJson == after.ResponseJson &&
+                ITimologiaSubmissionAttempt.IsExternalIdTaken(before.StatusCode, before.ResponseJson);
+        }
+
         private bool IsLegacyMyDataError228Upgrade(
             SqlFiscalDatabase.JournalEntry previous,
             SqlFiscalDatabase.JournalEntry current)

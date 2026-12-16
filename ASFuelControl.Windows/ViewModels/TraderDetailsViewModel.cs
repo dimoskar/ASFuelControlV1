@@ -265,9 +265,25 @@ namespace ASFuelControl.Windows.ViewModels
             }
         }
 
+        internal static bool CanEditExistingVat()
+        {
+            return Program.AdminConnected || (Program.CurrentUserId != Guid.Empty &&
+                Program.CurrentUserLevel == Common.Enumerators.ApplicationUserLevelEnum.Administrator);
+        }
+
         public override bool Save(DatabaseModel db, Guid id)
         {
             this.Errors = new ValidationError[] { };
+            if (this.EntityState != EntityStateEnum.Added && this.EntityState != EntityStateEnum.Deleted && !CanEditExistingVat())
+            {
+                var existingTrader = db.Traders.SingleOrDefault(trader => trader.TraderId == id);
+                if (existingTrader != null && !string.Equals(existingTrader.TaxRegistrationNumber ?? "",
+                    this.TaxRegistrationNumber ?? "", StringComparison.Ordinal))
+                {
+                    this.AddError("Σφάλμα καταχώρησης ΑΦΜ", "Μόνο ο διαχειριστής μπορεί να αλλάξει το Α.Φ.Μ. υπάρχοντος συναλλασσόμενου. Ανοίξτε ξανά την καρτέλα για να φορτώσετε τα τρέχοντα στοιχεία.");
+                    return false;
+                }
+            }
             if (this.TaxRegistrationNumber != null && this.TaxRegistrationNumber != "")
             {
                 if (this.TaxRegistrationNumber.Length < 9 || this.TaxRegistrationNumber.Length > 17)

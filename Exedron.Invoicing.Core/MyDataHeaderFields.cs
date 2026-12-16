@@ -20,13 +20,19 @@ namespace Exedron.Invoicing.Core
             }
         }
 
-        // Category 11 documents are transmitted as delivery notes even when the
-        // host invoice type was not explicitly configured as one. Keep this as a
-        // derived transmission value so the original invoice model remains intact.
+        // Category 11 also covers financial credits for an earlier heating sale.
+        // Only a credit explicitly marked for movement describes a new delivery.
+        private static bool IsCreditWithoutDelivery(InvoiceHeader header)
+        {
+            return header != null && !header.DeliveryNote &&
+                (header.InvoiceType == "5.1" || header.InvoiceType == "5.2" || header.InvoiceType == "11.4");
+        }
+
         public static bool IsDeliveryNote(InvoiceModel invoice)
         {
-            return invoice?.InvoiceHeader != null &&
-                (invoice.InvoiceHeader.DeliveryNote || SpecialInvoiceCategory(invoice) == 11);
+            var header = invoice?.InvoiceHeader;
+            if (header == null || IsCreditWithoutDelivery(header)) return false;
+            return header.DeliveryNote || SpecialInvoiceCategory(invoice) == 11;
         }
 
         // myDATA requires movePurpose whenever isDeliveryNote is true. Older saved
@@ -35,7 +41,7 @@ namespace Exedron.Invoicing.Core
         public static MovePurposeEnum EffectiveMovePurpose(InvoiceModel invoice)
         {
             var header = invoice?.InvoiceHeader;
-            if (header == null) return MovePurposeEnum.None;
+            if (header == null || IsCreditWithoutDelivery(header)) return MovePurposeEnum.None;
             return IsDeliveryNote(invoice) && header.MovePurpose == MovePurposeEnum.None
                 ? MovePurposeEnum.Sales
                 : header.MovePurpose;
@@ -47,6 +53,7 @@ namespace Exedron.Invoicing.Core
         public static OtherDeliveryNoteHeader EffectiveDeliveryHeader(InvoiceModel invoice)
         {
             var header = invoice?.InvoiceHeader;
+            if (IsCreditWithoutDelivery(header)) return null;
             if (header == null || !IsDeliveryNote(invoice)) return header?.OtherDeliveryNoteHeader;
             var saved = header.OtherDeliveryNoteHeader;
             var result = new OtherDeliveryNoteHeader

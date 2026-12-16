@@ -2,7 +2,6 @@
 <Project ToolsVersion="12.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
     <VisualStudioVersion Condition="'$(VisualStudioVersion)' == ''">10.0</VisualStudioVersion>
-    <EnhancerAssembly>$(SolutionDir)\packages\Telerik.DataAccess.Fluent.2018.0.1127.1\tools\enhancer\enhancer.exe</EnhancerAssembly>
     <PublishUrl>publish\</PublishUrl>
     <Install>true</Install>
     <InstallFrom>Disk</InstallFrom>
@@ -1068,7 +1067,6 @@
     </None>
     <None Include="DBScripts\EF.Reverse.POCO.Core.ttinclude" />
     <None Include="DBScripts\EF.Reverse.POCO.ttinclude" />
-    <None Include="OpenAccessNuGet.targets" />
     <None Include="packages.config" />
     <None Include="Properties\app.manifest" />
     <None Include="Properties\DataSources\ASFuelControl.Data.AlertDefinition.datasource" />
@@ -1761,6 +1759,7 @@
     <None Include="Resources\Discount.png" />
     <None Include="Resources\error32.png" />
     <None Include="Resources\Statistics80.png" />
+    <None Include="Resources\Statistics128.png" />
     <None Include="Resources\MailSend.png" />
     <None Include="Resources\Refresh16.png" />
     <None Include="Resources\CardDisabled.png" />
@@ -1779,6 +1778,7 @@
     <None Include="Resources\PDFExport32.png" />
     <None Include="Resources\InvoiceReplace32.png" />
     <None Include="Resources\InvoiceCorrection32.png" />
+    <None Include="Resources\InvoiceUpload32.png" />
     <None Include="Resources\InvoiceCancel32.png" />
     <None Include="Resources\Payment32.png" />
     <None Include="Resources\Menu32.png" />
@@ -1856,6 +1856,7 @@
   <ItemGroup>
     <Compile Include="Threads\PrintAgent.Shared.cs" />
     <Compile Include="Threads\SharedInvoiceRuntime.cs" />
+    <Compile Include="Threads\SharedInvoiceRuntime.SignedMyData.cs" />
     <Compile Include="Threads\SharedMyDieselRuntime.cs" />
     <Compile Include="Threads\MyDieselPollingWorker.cs" />
     <Compile Include="Threads\SamtecSigningRetryWorker.cs" />
@@ -1930,7 +1931,6 @@
       <Name>Exedron.Invoicing.Adapters</Name>
     </ProjectReference>
   </ItemGroup>
-  <Import Project="OpenAccessNuget.targets" />
   <Import Project="$(SQLDBExtensionsRefPath)\Microsoft.Data.Tools.Schema.Sql.UnitTesting.targets" Condition="'$(SQLDBExtensionsRefPath)' != ''" />
   <Import Project="$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)\SSDT\Microsoft.Data.Tools.Schema.Sql.UnitTesting.targets" Condition="'$(SQLDBExtensionsRefPath)' == ''" />
   <PropertyGroup>

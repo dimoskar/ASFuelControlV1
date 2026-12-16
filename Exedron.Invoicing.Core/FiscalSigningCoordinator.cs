@@ -50,6 +50,7 @@ namespace Exedron.Invoicing.Core
                     }
                     var automatic = RetryFrozenIfAllowed(lease,previous);
                     if (automatic != null) return automatic;
+                    if (previous.State == FiscalSigningState.Unknown) return previous;
                     if (!retryDefinitiveFailure) return previous;
                 }
                 if (prepare == null) throw new ArgumentNullException(nameof(prepare));

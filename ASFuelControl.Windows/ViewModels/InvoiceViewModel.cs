@@ -165,12 +165,11 @@ namespace ASFuelControl.Windows.ViewModels
         }
 
         private void ApplyVatExemptionToTransformedLine(InvoiceLineViewModel targetLine,
-            decimal sourceUnitPrice, decimal sourceVatPercentage, bool sourcePriceIncludesVat)
+            Data.InvoiceLine source, bool sourcePriceIncludesVat, bool financialCredit, decimal? enteredPrice = null)
         {
             if (!this.VatExemption || targetLine == null)
                 return;
-            if (this.SelectedInvoiceType != null &&
-                this.SelectedInvoiceType.IsCancelation == true)
+            if (this.SelectedInvoiceType?.IsCancelation == true || IsExemptCreditLine(source, financialCredit))
                 return;
 
             // Pump sales carry the VAT-inclusive price of the original sale.
@@ -180,6 +179,8 @@ namespace ASFuelControl.Windows.ViewModels
             // A transformation can be created after the configured VAT rate has
             // changed. Use the VAT stored on the source line, rather than today's
             // configured rate, to recover the transaction's real net unit price.
+            decimal sourceVatPercentage = source.VatPercentage;
+            decimal sourceUnitPrice = enteredPrice ?? (sourcePriceIncludesVat ? SourceRetailUnitPrice(source) : SourceNetUnitPrice(source));
             decimal effectiveUnitPrice = sourcePriceIncludesVat && sourceVatPercentage > 0
                 ? RemoveVat(sourceUnitPrice, sourceVatPercentage, 5)
                 : sourceUnitPrice;
@@ -233,23 +234,45 @@ namespace ASFuelControl.Windows.ViewModels
             return line.UnitPrice;
         }
 
+        private static bool IsFinancialCredit(Data.InvoiceType type)
+        {
+            return type != null && type.OfficialEnumerator != 215 &&
+                (type.IsCancelation == true || type.OfficialEnumerator == 168 ||
+                 type.OfficialEnumerator == 169 || type.OfficialEnumerator == 175);
+        }
+
+        private static bool IsExemptCreditLine(Data.InvoiceLine source, bool financialCredit)
+        {
+            return financialCredit && source.VatPercentage == 0 && source.VatAmount == 0;
+        }
+
         private static void ApplyAuthoritativeSourcePricing(InvoiceLineViewModel targetLine,
-            Data.InvoiceLine sourceLine, bool sourcePriceIncludesVat)
+            Data.InvoiceLine sourceLine, bool sourcePriceIncludesVat, bool financialCredit)
         {
             if (targetLine == null || sourceLine == null)
                 return;
 
             TransformationUnitPrice prices = SourceTransformationUnitPrice(
-                sourceLine, sourcePriceIncludesVat);
+                sourceLine, sourcePriceIncludesVat, financialCredit);
             targetLine.SetTransformationUnitPrices(prices.Retail, prices.Net);
         }
 
         private static TransformationUnitPrice SourceTransformationUnitPrice(
-            Data.InvoiceLine sourceLine, bool sourcePriceIncludesVat)
+            Data.InvoiceLine sourceLine, bool sourcePriceIncludesVat, bool financialCredit)
         {
             if (sourceLine == null)
             {
                 throw new ArgumentNullException("sourceLine");
+            }
+
+            if (IsExemptCreditLine(sourceLine, financialCredit))
+            {
+                decimal issuedPrice = SourceNetUnitPrice(sourceLine);
+                if (issuedPrice == 0)
+                {
+                    issuedPrice = sourceLine.UnitPriceRetail;
+                }
+                return TransformationUnitPrice.FromNet(issuedPrice, 0);
             }
 
             bool retailAuthority = sourcePriceIncludesVat ||
@@ -272,19 +295,22 @@ namespace ASFuelControl.Windows.ViewModels
             InvoiceLineViewModel targetLine, Data.InvoiceLine sourceLine,
             bool sourcePriceIncludesVat, bool targetPriceIncludesVat,
             bool hasDispenserSource, bool vatExemption,
-            bool selectedDiscountUnchanged)
+            bool selectedDiscountUnchanged, bool financialCredit)
         {
             if (targetLine == null || sourceLine == null ||
-                !hasDispenserSource || vatExemption ||
                 !selectedDiscountUnchanged ||
                 targetLine.VatPercentage != sourceLine.VatPercentage)
             {
                 return false;
             }
 
-            TransformationUnitPrice sourcePrice =
-                SourceTransformationUnitPrice(sourceLine,
-                    sourcePriceIncludesVat);
+            bool exemptCredit = IsExemptCreditLine(sourceLine, financialCredit);
+            if (!exemptCredit && (!hasDispenserSource || vatExemption))
+            {
+                return false;
+            }
+
+            TransformationUnitPrice sourcePrice = SourceTransformationUnitPrice(sourceLine, sourcePriceIncludesVat, financialCredit);
             bool unchanged = TransformationFiscalAmountPolicy
                 .HasUnchangedPriceAndVolume(sourceLine.Volume,
                     targetLine.Volume, sourcePrice,
@@ -300,6 +326,9 @@ namespace ASFuelControl.Windows.ViewModels
             // gross and its matching VAT/discount split. Keep those fiscal
             // amounts while retaining the target's existing adjusted volume and
             // VAT-inclusive/VAT-exclusive unit-price representation.
+            // Assign the percentage under preservation: its setter normally
+            // recalculates both discounts from the displayed price and volume.
+            targetLine.PreserveFiscalAmounts = true;
             targetLine.DiscountAmountRetail = sourceLine.DiscountAmountRetail;
             targetLine.DiscountAmountWhole = sourceLine.DiscountAmountWhole;
             targetLine.DiscountAmount = targetPriceIncludesVat
@@ -308,7 +337,6 @@ namespace ASFuelControl.Windows.ViewModels
             targetLine.DiscountPercentage = sourceLine.DiscountPercentage;
             targetLine.TotalPrice = sourceLine.TotalPrice;
             targetLine.VatAmount = sourceLine.VatAmount;
-            targetLine.PreserveFiscalAmounts = true;
             return true;
         }
 
@@ -1501,6 +1529,7 @@ namespace ASFuelControl.Windows.ViewModels
                 if (transformationType == null)
                     return Guid.Empty;
                 bool sourceHasFinancialData = invoice.InvoiceType != null && invoice.InvoiceType.ShowFinancialData == true;
+                bool financialCredit = IsFinancialCredit(invType);
                 bool sourcePriceIncludesVat = SourcePriceIncludesVat(invoice);
                 bool targetPriceIncludesVat = TargetPriceIncludesVat(invType);
                 bool guideOnlyTarget = !createFiscalRelations ||
@@ -1573,13 +1602,7 @@ namespace ASFuelControl.Windows.ViewModels
                             vd.InvoiceLineId = line.InvoiceLineId;
                             vd.TaxValue = line.VatAmount;
                             vd.VatPercentage = line.VatPercentage;
-                            bool linePriceIncludesVat = sourcePriceIncludesVat ||
-                                line.SalesTransaction != null;
-                            var sourcePrices = linePriceIncludesVat
-                                ? TransformationUnitPrice.FromRetail(
-                                    SourceRetailUnitPrice(line), line.VatPercentage)
-                                : TransformationUnitPrice.FromNet(
-                                    SourceNetUnitPrice(line), line.VatPercentage);
+                            var sourcePrices = SourceTransformationUnitPrice(line, sourcePriceIncludesVat, financialCredit);
                             vd.UnitPrice = targetPriceIncludesVat
                                 ? sourcePrices.Retail
                                 : sourcePrices.Net;
@@ -1659,14 +1682,12 @@ namespace ASFuelControl.Windows.ViewModels
                                 ApplyEnteredTransformationPrice(invLine, vd.UnitPrice,
                                     line.VatPercentage, targetPriceIncludesVat);
                             else
-                                ApplyAuthoritativeSourcePricing(invLine, line, sourcePriceIncludesVat);
+                                ApplyAuthoritativeSourcePricing(invLine, line, sourcePriceIncludesVat, financialCredit);
                             bool linePriceIncludesVat = sourcePriceIncludesVat ||
                                 line.SalesTransaction != null;
-                            this.ApplyVatExemptionToTransformedLine(invLine,
-                                args.AllowUnitPriceEdit ? vd.UnitPrice :
-                                    (linePriceIncludesVat ? SourceRetailUnitPrice(line) : SourceNetUnitPrice(line)),
-                                line.VatPercentage,
-                                args.AllowUnitPriceEdit ? targetPriceIncludesVat : linePriceIncludesVat);
+                            bool priceIncludesVat = args.AllowUnitPriceEdit ? targetPriceIncludesVat : linePriceIncludesVat;
+                            decimal? enteredPrice = args.AllowUnitPriceEdit ? (decimal?)vd.UnitPrice : null;
+                            this.ApplyVatExemptionToTransformedLine(invLine, line, priceIncludesVat, financialCredit, enteredPrice);
                             decimal sourceSelectedDiscount = targetPriceIncludesVat
                                 ? line.DiscountAmountRetail
                                 : line.DiscountAmountWhole;
@@ -1681,7 +1702,7 @@ namespace ASFuelControl.Windows.ViewModels
                                     invLine, line, sourcePriceIncludesVat,
                                     targetPriceIncludesVat,
                                     hasDispenserSource, this.VatExemption,
-                                    selectedDiscountUnchanged);
+                                    selectedDiscountUnchanged, financialCredit);
                             invLine.PropertyChanged += Ilvm_PropertyChanged;
                             this.lines.Add(invLine);
                             if (!fiscalAmountsPreserved)
@@ -1719,7 +1740,7 @@ namespace ASFuelControl.Windows.ViewModels
                         invLine.VatPercentage = line.VatPercentage;
                         invLine.VatAmount = line.VatAmount;
                         invLine.TotalPrice = line.TotalPrice;
-                        ApplyAuthoritativeSourcePricing(invLine, line, sourcePriceIncludesVat);
+                        ApplyAuthoritativeSourcePricing(invLine, line, sourcePriceIncludesVat, financialCredit);
                         invLine.Volume = line.Volume;
                         invLine.VolumeNormalized = line.VolumeNormalized;
                         invLine.TankFillingId = line.TankFillingId;
@@ -1738,19 +1759,17 @@ namespace ASFuelControl.Windows.ViewModels
                         invLine.DiscountAmountRetail = line.DiscountAmountRetail;
                         invLine.DiscountAmountWhole = line.DiscountAmountWhole;
                         invLine.DiscountPercentage = line.DiscountPercentage;
-                        ApplyAuthoritativeSourcePricing(invLine, line, sourcePriceIncludesVat);
+                        ApplyAuthoritativeSourcePricing(invLine, line, sourcePriceIncludesVat, financialCredit);
                         invLine.VatPercentage = line.VatPercentage;
                         invLine.VatAmount = line.VatAmount;
                         invLine.TotalPrice = line.TotalPrice;
                         bool linePriceIncludesVat = sourcePriceIncludesVat ||
                             line.SalesTransaction != null;
-                        this.ApplyVatExemptionToTransformedLine(invLine,
-                            linePriceIncludesVat ? SourceRetailUnitPrice(line) : SourceNetUnitPrice(line),
-                            line.VatPercentage, linePriceIncludesVat);
+                        this.ApplyVatExemptionToTransformedLine(invLine, line, linePriceIncludesVat, financialCredit);
                         PreserveSourceFiscalAmountsWhenUnchanged(
                             invLine, line, sourcePriceIncludesVat,
                             targetPriceIncludesVat, hasDispenserSource,
-                            this.VatExemption, true);
+                            this.VatExemption, true, financialCredit);
 
                         this.lines.Add(invLine);
                         lineRelations.Add(line.InvoiceLineId, invLine.InvoiceLineId);
@@ -1841,6 +1860,7 @@ namespace ASFuelControl.Windows.ViewModels
                 var transformationType = db.InvoiceTypeTransforms.Where(i => i.ParentInvoiceTypeId == fromType && i.ChildInvoiceTypeId == invoiceType).FirstOrDefault();
                 if (transformationType == null)
                     return;
+                bool financialCredit = IsFinancialCredit(invType);
                 bool sourcePriceIncludesVat = SourcePriceIncludesVat(invoice);
                 bool targetPriceIncludesVat = TargetPriceIncludesVat(invType);
                 this.EntityState = EntityStateEnum.Added;
@@ -1883,13 +1903,7 @@ namespace ASFuelControl.Windows.ViewModels
                             vd.InvoiceLineId = line.InvoiceLineId;
                             vd.TaxValue = line.VatAmount;
                             vd.VatPercentage = line.VatPercentage;
-                            bool linePriceIncludesVat = sourcePriceIncludesVat ||
-                                line.SalesTransaction != null;
-                            var sourcePrices = linePriceIncludesVat
-                                ? TransformationUnitPrice.FromRetail(
-                                    SourceRetailUnitPrice(line), line.VatPercentage)
-                                : TransformationUnitPrice.FromNet(
-                                    SourceNetUnitPrice(line), line.VatPercentage);
+                            var sourcePrices = SourceTransformationUnitPrice(line, sourcePriceIncludesVat, financialCredit);
                             vd.UnitPrice = targetPriceIncludesVat
                                 ? sourcePrices.Retail
                                 : sourcePrices.Net;
@@ -1935,9 +1949,12 @@ namespace ASFuelControl.Windows.ViewModels
                             invLine.SetSourceNozzleContext(line);
                             bool linePriceIncludesVat = sourcePriceIncludesVat ||
                                 line.SalesTransaction != null;
-                            this.ApplyVatExemptionToTransformedLine(invLine,
-                                linePriceIncludesVat ? SourceRetailUnitPrice(line) : SourceNetUnitPrice(line),
-                                line.VatPercentage, linePriceIncludesVat);
+                            this.ApplyVatExemptionToTransformedLine(invLine, line, linePriceIncludesVat, financialCredit);
+                            if (IsExemptCreditLine(line, financialCredit))
+                            {
+                                bool unchangedDiscount = vd.DiscountAmount == line.DiscountAmount;
+                                PreserveSourceFiscalAmountsWhenUnchanged(invLine, line, sourcePriceIncludesVat, targetPriceIncludesVat, false, this.VatExemption, unchangedDiscount, financialCredit);
+                            }
                             invLine.PropertyChanged += Ilvm_PropertyChanged;
                             this.lines.Add(invLine);
                             lineRelations.Add(line.InvoiceLineId, invLine.InvoiceLineId);
@@ -1966,19 +1983,21 @@ namespace ASFuelControl.Windows.ViewModels
                         invLine.VatPercentage = line.VatPercentage;
                         invLine.VatAmount = line.VatAmount;
                         invLine.TotalPrice = line.TotalPrice;
-                        ApplyAuthoritativeSourcePricing(invLine, line,
-                            sourcePriceIncludesVat);
+                        ApplyAuthoritativeSourcePricing(invLine, line, sourcePriceIncludesVat, financialCredit);
                         invLine.Volume = line.Volume;
                         invLine.VolumeNormalized = line.VolumeNormalized;
                         invLine.TankFillingId = line.TankFillingId;
                         bool linePriceIncludesVat = sourcePriceIncludesVat ||
                             line.SalesTransaction != null;
-                        this.ApplyVatExemptionToTransformedLine(invLine,
-                            linePriceIncludesVat ? SourceRetailUnitPrice(line) : SourceNetUnitPrice(line),
-                            line.VatPercentage, linePriceIncludesVat);
+                        this.ApplyVatExemptionToTransformedLine(invLine, line, linePriceIncludesVat, financialCredit);
                         invLine.PropertyChanged += Ilvm_PropertyChanged;
 
                         invLine.SetSourceNozzleContext(line);
+                        if (IsExemptCreditLine(line, financialCredit))
+                        {
+                            ApplyAuthoritativeSourcePricing(invLine, line, sourcePriceIncludesVat, financialCredit);
+                            PreserveSourceFiscalAmountsWhenUnchanged(invLine, line, sourcePriceIncludesVat, targetPriceIncludesVat, false, this.VatExemption, true, financialCredit);
+                        }
 
                         this.lines.Add(invLine);
                         lineRelations.Add(line.InvoiceLineId, invLine.InvoiceLineId);

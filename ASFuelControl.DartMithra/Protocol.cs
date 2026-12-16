@@ -416,6 +416,7 @@ namespace ASFuelControl.DartMithra
             foreach (Nozzle nz in fp.Nozzles)
             {
                 nz.SetExtendedProperty(InitialTotalReadProperty, false);
+                nz.SetExtendedProperty("Mithra.InitialMeterSample", -1M);
                 QueueTotals(nz, "initialization-" + reason);
             }
 
@@ -530,9 +531,11 @@ namespace ASFuelControl.DartMithra
             {
                 if (buffer == null || buffer.Length == 0)
                     return;
+                string commandName = DescribeCommand(buffer);
+                buffer = EscapeDataFrame(buffer);
                 LoggerFlow(string.Format(
                     "TX pump={0}, command={1}, bytes={2}",
-                    fp == null ? -1 : fp.Address, DescribeCommand(buffer),
+                    fp == null ? -1 : fp.Address, commandName,
                     BitConverter.ToString(buffer)));
                 if (this.serialPort.IsOpen)
                 {
@@ -640,6 +643,33 @@ namespace ASFuelControl.DartMithra
             return "DataCommand";
         }
 
+        // S4 code transparency applies to data and CRC, never the final ETX/SF.
+        internal static byte[] EscapeDataFrame(byte[] frame)
+        {
+            if (frame.Length <= 3)
+                return frame;
+            var wire = new List<byte>(frame.Length);
+            for (int i = 0; i < frame.Length; i++)
+            {
+                if (i >= 2 && i < frame.Length - 2 && frame[i] == 0xFA)
+                    wire.Add(0x10);
+                wire.Add(frame[i]);
+            }
+            return wire.ToArray();
+        }
+
+        private static byte[] DecodeDataFrame(byte[] frame)
+        {
+            var decoded = new List<byte>(frame.Length);
+            for (int i = 0; i < frame.Length; i++)
+            {
+                if (i >= 2 && i < frame.Length - 3 && frame[i] == 0x10 && frame[i + 1] == 0xFA)
+                    i++;
+                decoded.Add(frame[i]);
+            }
+            return decoded.ToArray();
+        }
+
         private bool HasValidDataFrameCrc(byte[] frame, out string validationError)
         {
             validationError = null;
@@ -650,6 +680,7 @@ namespace ASFuelControl.DartMithra
                 return false;
             }
 
+            frame = DecodeDataFrame(frame);
             int crcOffset = frame.Length - 4;
             byte[] crcData = frame.Take(crcOffset).ToArray();
             ushort calculatedCrc = Commands.CRC.ComputeChecksum(crcData);
@@ -881,6 +912,8 @@ namespace ASFuelControl.DartMithra
                 }
 
                 FuelPoint fp = nz.ParentFuelPoint;
+                bool needsInitialMeter = (bool)fp.GetExtendedProperty(InitializationPendingProperty, false) &&
+                    !(bool)nz.GetExtendedProperty(InitialTotalReadProperty, false);
                 if (initializationOnly)
                 {
                     // Acknowledge only a standalone meter response. A mixed frame
@@ -892,6 +925,18 @@ namespace ASFuelControl.DartMithra
                         recovery.RecoveryFramePending = true;
                         return;
                     }
+                }
+                if (needsInitialMeter && (decimal)nz.GetExtendedProperty("Mithra.InitialMeterSample", -1M) != VolumeTotalizer)
+                {
+                    nz.SetExtendedProperty("Mithra.InitialMeterSample", VolumeTotalizer);
+                    byte[] acknowledgement = Commands.ACK(fp.Address);
+                    byte[] response = ExecuteAndReadResponse(acknowledgement, fp, 25, false);
+                    AnalyzeDart(response, fp);
+                    nz.QueryTotals = true;
+                    return;
+                }
+                if (initializationOnly)
+                {
                     byte[] acknowledgement = Commands.ACK(fp.Address);
                     byte[] response = ExecuteAndReadResponse(acknowledgement, fp, 25, false);
                     nz.TotalVolume = VolumeTotalizer;
@@ -908,8 +953,6 @@ namespace ASFuelControl.DartMithra
                     byte[] acknowledgement = Commands.ACK(fp.Address);
                     byte[] response = ExecuteAndReadResponse(acknowledgement, fp, 25, false);
                     RememberClosingNozzleReports(fp, response);
-                    nz.TotalVolume = VolumeTotalizer;
-                    nz.LastTotalVolume = state.Pending.Opening ?? VolumeTotalizer;
                     nz.QueryTotals = false;
                     CompleteInitializationRead(nz);
                     CheckClosingMeter(fp, VolumeTotalizer);
@@ -1427,7 +1470,11 @@ namespace ASFuelControl.DartMithra
                 if (frameEnd < 0)
                     break;
 
-                frames.Add(response.Skip(frameStart).Take(frameEnd + 2 - frameStart).ToArray());
+                // Split on the wire delimiter first. An escaped CRC can itself
+                // decode to 03 FA and must never truncate the logical frame.
+                byte[] wire = response.Skip(frameStart).Take(frameEnd + 2 - frameStart).ToArray();
+                byte[] decoded = DecodeDataFrame(wire);
+                frames.Add(decoded);
                 cursor = frameEnd + 2;
             }
 
@@ -1547,6 +1594,7 @@ namespace ASFuelControl.DartMithra
                         "ANALYZE pump={0}, frameBytes={1}, frame={2}",
                         fp.Address, frame.Length, BitConverter.ToString(frame)));
                     int transactionEnd = frame.Length - 4;
+                    bool mithraLiftStatus = false;
                     int transactionOffset = 2;
                     while (transactionOffset + 1 < transactionEnd)
                     {
@@ -1567,6 +1615,7 @@ namespace ASFuelControl.DartMithra
                         switch (dataType)
                         {
                             case 0x01:
+                                mithraLiftStatus = clearData.Length == 1 && clearData[0] == 0x09;
                                 HandleStatusTransaction(fp, clearData);
                                 break;
                             case 0x02:
@@ -1574,7 +1623,7 @@ namespace ASFuelControl.DartMithra
                                     ApplyFilledValues(fp, clearData);
                                 break;
                             case 0x03:
-                                HandleNozzleStatusTransaction(fp, clearData);
+                                HandleNozzleStatusTransaction(fp, clearData, mithraLiftStatus);
                                 break;
                         }
 
@@ -1731,7 +1780,7 @@ namespace ASFuelControl.DartMithra
                 fp.GetExtendedProperty(FinalizationPendingProperty, false)));
         }
 
-        private void HandleNozzleStatusTransaction(FuelPoint fp, byte[] clearData)
+        private void HandleNozzleStatusTransaction(FuelPoint fp, byte[] clearData, bool mithraLiftStatus = false)
         {
             if (clearData == null || clearData.Length < 4)
                 return;
@@ -1776,9 +1825,18 @@ namespace ASFuelControl.DartMithra
             if (selectedNozzleIndex < 0 || selectedNozzleIndex >= fp.Nozzles.Count())
                 return;
 
-            if (state.Pending == null && (state.NozzleWaitingForReset != 0 ||
+            // Some Mithra units report DC1=09 together with the live DC3 lift.
+            // Only accept that paired report on an idle pump. A standalone 09
+            // cannot release an outstanding reset, close, stop or authorization.
+            bool pairedLift = mithraLiftStatus && state.ReportedPumpStatus == 0x09 &&
+                state.NozzleWaitingForReset == 0 && !fp.Halted &&
+                (fp.Status == FuelPointStatusEnum.Idle || fp.Status == FuelPointStatusEnum.Nozzle ||
+                 (fp.Status == FuelPointStatusEnum.Offline && !state.Restored));
+            if (state.Pending == null && !pairedLift && (state.NozzleWaitingForReset != 0 ||
                 (state.ReportedPumpStatus != 0x01 && state.ReportedPumpStatus != 0x02 && state.ReportedPumpStatus != 0x04)))
             {
+                if (state.ReportedPumpStatus == 0x09)
+                    return;
                 state.NozzleWaitingForReset = nozzleStatus;
                 return;
             }

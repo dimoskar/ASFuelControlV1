@@ -15,6 +15,8 @@ namespace Exedron.Invoicing.Core
             bool retryRejected = false, bool recoveryOnly = false, Action<ProviderPaymentAttempt> beforeSignature = null)
         {
             var attempt = store.LoadLatest(request.InvoiceId);
+            if (attempt?.State == ProviderPaymentAttemptStates.Superseded && (recoveryOnly || !retryRejected))
+                return attempt;
             if (attempt != null && (attempt.State == "Declined" || attempt.State == "Failed" || attempt.State == "Voided") && !retryRejected)
                 return attempt;
             if (attempt == null && recoveryOnly) throw new InvalidOperationException("No payment exists to recover.");

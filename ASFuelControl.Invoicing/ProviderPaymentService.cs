@@ -68,11 +68,10 @@ namespace ASFuelControl.Invoicing
                     item.Operation == "Payment");
                 var changedWorkflow = source as InvoiceWorkflowSnapshot;
                 bool paymentMethodChanged = saved != null &&
-                    HasPaymentMethodChangeAfter(changedWorkflow,
-                        saved.UpdatedUtc);
+                    HasPaymentMethodChangeAfter(changedWorkflow, saved.AttemptId, saved.UpdatedUtc);
                 bool replaceTerminalPayment = paymentMethodChanged &&
                     (saved.State == "Declined" || saved.State == "Failed" ||
-                     saved.State == "Voided");
+                     saved.State == "Voided" || saved.State == ProviderPaymentAttemptStates.Superseded);
                 bool resolvedVoid = saved != null && saved.State == "Voided" &&
                     records.Any(item => item.Operation == "Void" &&
                         item.State == FiscalPaymentState.Accepted.ToString() &&
@@ -137,7 +136,7 @@ namespace ASFuelControl.Invoicing
                     var priorProviderSessions = history.Load(lease,FiscalJournalFamily.ProviderSession);
                     if (priorProviderSessions.Any() && !(changedWorkflow?.PaymentMethodChanges?.Count > 0 &&
                         priorProviderSessions.All(item => item.Operation == "SignPayment" &&
-                            (item.State == "Rejected" || item.State == "Cancelled" || item.State == "Expired"))))
+                            (item.State == "Rejected" || item.State == "Cancelled" || item.State == "Expired" || item.State == ProviderPaymentAttemptStates.Superseded))))
                         throw new InvalidOperationException("Existing ProviderSession history requires reconciliation.");
                     var priorSubmissions = history.Load(lease,FiscalJournalFamily.Submission);
                     if (priorSubmissions.Any() && !(changedWorkflow?.PaymentMethodChanges?.Count > 0 &&
@@ -255,6 +254,7 @@ namespace ASFuelControl.Invoicing
                     if (payment.State != "Approved" && payment.State != "Invoiced") return new ProviderPaymentResult { Payment = payment };
                     InvoiceResponse response = null;
                     bool retryableSubmission = submission != null &&
+                        !ProviderSubmissionService.IsLegacyITimologiaExternalIdConflict(submission) &&
                         (submission.State == "Rejected" || submission.State == "RetryAuthorized");
                     bool manualReconciliationRequired = submission != null &&
                         submission.State == "ReconciliationRequired" && !recoverOnly;
@@ -311,15 +311,13 @@ namespace ASFuelControl.Invoicing
                 throw new InvalidOperationException("A refund requires an explicit original accepted payment reference; invoice retry cannot infer it.");
         }
         private static bool HasPaymentMethodChangeAfter(
-            InvoiceWorkflowSnapshot workflow, DateTime paymentUpdatedUtc)
+            InvoiceWorkflowSnapshot workflow, Guid paymentAttemptId, DateTime paymentUpdatedUtc)
         {
             if (workflow?.PaymentMethodChanges == null)
             {
                 return false;
             }
-            return workflow.PaymentMethodChanges.Any(change =>
-                change.PreviousPaymentType != change.PaymentType &&
-                change.ChangedUtc > paymentUpdatedUtc);
+            return workflow.PaymentMethodChanges.Any(change => change.Supersedes(paymentAttemptId, paymentUpdatedUtc));
         }
         private sealed class PaymentSnapshot
         {
